@@ -1,0 +1,734 @@
+%%{init: {
+  "theme": "dark",
+  "themeVariables": {
+    "background": "#0b1020",
+    "primaryColor": "#111827",
+    "primaryTextColor": "#f1f5f9",
+    "primaryBorderColor": "#64748b",
+    "lineColor": "#94a3b8",
+    "secondaryColor": "#1e293b",
+    "tertiaryColor": "#0f172a",
+    "actorBkg": "#111827",
+    "actorBorder": "#64748b",
+    "actorTextColor": "#f8fafc",
+    "actorLineColor": "#475569",
+    "signalColor": "#cbd5e1",
+    "signalTextColor": "#e2e8f0",
+    "labelBoxBkgColor": "#1e293b",
+    "labelBoxBorderColor": "#64748b",
+    "labelTextColor": "#f8fafc",
+    "loopTextColor": "#f8fafc",
+    "noteBkgColor": "#1e293b",
+    "noteBorderColor": "#64748b",
+    "noteTextColor": "#e2e8f0",
+    "activationBkgColor": "#334155",
+    "activationBorderColor": "#94a3b8"
+  }
+}}%%
+
+sequenceDiagram
+    autonumber
+
+    box rgb(23,37,84) Input loop
+        participant API as process
+        participant D as astits.Demuxer
+        participant R as Remuxer
+    end
+
+    box rgb(49,46,129) Program discovery
+        participant PAT as PATCollector
+        participant PMT as pmtTransformer
+    end
+
+    box rgb(5,46,22) Per-PID input
+        participant MS as mediaStream PID 0x0100
+        participant PC as PESCollector
+    end
+
+    box rgb(69,10,10) AVC processing
+        participant AVC as avc.Transformer
+        participant PQ as pendingPES queue
+        participant C as CBCEncryptor
+        participant E as ebspEscaper
+    end
+
+    box rgb(8,51,68) Per-PID output
+        participant A as outputAligner
+        participant TP as TSPacketizer
+    end
+
+    box rgb(46,16,101) Global ordering
+        participant OA as outputAssembler
+        participant Q as CommitQueue
+    end
+
+    box rgb(38,38,38) Final output
+        participant M as astits.Muxer
+        participant W as io.Writer
+    end
+
+    API->>API: cfg.Validate()
+    API-->>API: nil
+    API->>D: NewDemuxer(reader, packetSize=188)
+    D-->>API: demuxer
+    API->>M: NewMuxer(ctx, writer)
+    M-->>API: muxer
+    API->>R: newRemuxer(muxer, inputEncrypted=false, cfg)
+    R->>PAT: NewPATCollector(program=1)
+    PAT-->>R: collector
+    R->>OA: newOutputAssembler(muxer)
+    OA->>Q: initialize CommitQueue
+    Q-->>OA: empty queue
+    OA-->>R: outputAssembler
+    R->>PMT: newPMTTransformer(inputEncrypted=false, complete=OA.Commit)
+    PMT-->>R: transformer
+    R-->>API: remuxer
+
+    Note over AVC,E: New transformer structure:<br/>PESPayload scans slices with bytes.Index instead of consumeByte<br/>pendingPES tracks header + un-emitted source byte count<br/>pattern[49] is used for probe and 16-byte AES lookahead<br/>zeroRun only retains unresolved trailing zeros<br/>write(data, escaped) restores PES boundaries without callbacks
+
+    Note over API,W: Fake chunk contains 8 TS packets:<br/>T0 PAT<br/>T1 PMT<br/>T2 A0: PES A start with PTS, CC=0, ES[0:170]<br/>T3 A1: CC=1, ES[170:354], ends 00 00<br/>T4 A2: CC=2, ES[354:394], starts 03 01<br/>T5 B0: PES B start without PTS, CC=3, ES[0:175]<br/>T6 B1: CC=4, ES[175:359], ends 00 00<br/>T7 B2: CC=5, ES[359:399], starts 07
+
+    rect rgba(0,0,0,0)
+        Note over API,Q: PAT and PMT initialization
+
+        API->>D: NextPacket()
+        D->>D: Parse 188-byte TS packet
+        D-->>API: T0 PAT, nil
+        API->>R: Consume(T0 PAT)
+        R->>OA: Reserve()
+        OA->>Q: Reserve()
+        Q->>Q: Append unresolved slot 0
+        Q-->>OA: token T0
+        OA-->>R: token T0
+        R->>PAT: Consume(PUSI=true, payload)
+        PAT->>PAT: Collect PSI section
+        PAT->>PAT: ParsePSISection and validate CRC
+        PAT->>PAT: Find program 1
+        PAT-->>R: PMT PID 0x1000, found=true, nil
+        R->>R: pmtPID = 0x1000
+        R->>OA: CommitOriginal(T0, PAT)
+        OA->>OA: ClonePacket(PAT)
+        OA->>Q: Commit(T0, [PAT clone])
+        Q->>Q: Mark slot T0 ready
+        Q-->>OA: nil
+        OA->>Q: Drain(write)
+        Q->>Q: Remove ready prefix T0
+        Q-->>OA: [PAT clone]
+        OA->>M: WritePacket(PAT clone)
+        M->>W: Write(serialized 188 bytes)
+        W-->>M: 188, nil
+        M-->>OA: 188, nil
+        OA-->>R: nil
+        R-->>API: nil
+
+        API->>D: NextPacket()
+        D->>D: Parse 188-byte TS packet
+        D-->>API: T1 PMT PID 0x1000, nil
+        API->>R: Consume(T1 PMT)
+        R->>OA: Reserve()
+        OA->>Q: Reserve()
+        Q->>Q: Append unresolved slot 1
+        Q-->>OA: token T1
+        OA-->>R: token T1
+        R->>PMT: Consume(T1, PMT packet)
+        PMT->>PMT: collectPMT()
+        PMT->>PMT: Parse PSI section and validate CRC
+        PMT->>PMT: Discover H.264 PID 0x0100
+        PMT->>PMT: pending += token T1 and PMT section
+        PMT->>PMT: patches[0x0100] = nil
+        PMT->>PMT: completeReady sees missing patch
+        PMT-->>R: streams=[H.264 PID 0x0100], nil
+
+        R->>R: updateMediaStreams(streams)
+        R->>A: newOutputAligner(PID 0x0100)
+        A->>TP: NewTSPacketizer(PID 0x0100)
+        TP-->>A: packetizer
+        A-->>R: aligner
+        R->>C: NewCBCEncryptor(key, IV)
+        C-->>R: CBC encryptor
+        R->>AVC: NewTransformer(aligner, CBC encryptor, PMT.Signal)
+        AVC->>PMT: Signal(PID 0x0100, patchPMT)
+        PMT->>PMT: patches[0x0100] = patchPMT
+        PMT->>PMT: completeReady()
+        PMT->>PMT: stream_type 0x1B → 0xDB
+        PMT->>PMT: Add private_data_indicator "zavc"
+        PMT->>PMT: Increment PMT version and PacketizePSISection
+        PMT->>OA: Commit(T1, [patched PMT])
+        OA->>Q: Commit(T1, [patched PMT])
+        Q->>Q: Mark slot T1 ready
+        Q-->>OA: nil
+        OA->>Q: Drain(write)
+        Q->>Q: Remove ready prefix T1
+        Q-->>OA: [patched PMT]
+        OA->>M: WritePacket(patched PMT)
+        M->>W: Write(serialized 188 bytes)
+        W-->>M: 188, nil
+        M-->>OA: 188, nil
+        OA-->>PMT: nil
+        PMT-->>AVC: nil
+        AVC-->>R: AVC transformer, nil
+        R->>MS: newMediaStream(PID 0x0100, aligner, AVC)
+        MS-->>R: mediaStream
+        R-->>API: nil
+    end
+
+    rect rgba(0,0,0,0)
+        Note over API,W: T2 / A0: first PES and first NAL begin
+
+        API->>D: NextPacket()
+        D->>D: Parse header PID=0x0100<br/>PUSI=true, CC=0, payload=184
+        D-->>API: T2 A0, nil
+        API->>R: Consume(T2 A0)
+        R->>OA: Reserve()
+        OA->>Q: Reserve()
+        Q->>Q: Append unresolved slot 2
+        Q-->>OA: token T2
+        OA-->>R: token T2
+        R->>MS: Active()
+        MS-->>R: false
+        R->>MS: Consume(T2, A0)
+
+        MS->>A: registerInputPacket(T2, A0)
+        A->>A: clonePacketMetadata(A0)
+        A->>A: metadata CC=0, hasPayload=true<br/>adaptation=nil
+        A->>TP: SetContinuityCounter(0)
+        TP-->>A: void
+        A->>A: pendingPES += PES A
+        A->>A: tokens += T2
+        A-->>MS: nil
+
+        MS->>PC: Consume(PUSI=true, payload A0)
+        PC->>PC: start()<br/>active=true, payloadRemaining=-1
+        PC->>PC: consumeHeader first 9 bytes
+        PC->>PC: Read headerDataLength=5<br/>headerLength=14, PES length=0
+        PC->>PC: consumeHeader remaining 5 bytes
+        PC->>AVC: PESHeader(A)
+        AVC->>AVC: Clone header and set PES length to 00 00
+        AVC->>A: PESHeader(A)
+        A->>A: Pop pending metadata A
+        A->>TP: SetNextPacketAdaptationField(nil)
+        TP-->>A: nil, ignored
+        A->>TP: BeginPES(header A)
+        TP->>TP: Buffer 14-byte PES header<br/>PUSI=true, CC=0
+        TP-->>A: nil
+        A-->>AVC: nil
+        AVC->>PQ: Append PES A<br/>bytes=0, started=true, ended=false
+        PQ-->>AVC: queued
+        AVC->>AVC: inputPESOpen=true
+        AVC-->>PC: nil
+
+        PC->>AVC: PESPayload(ES A[0:170])
+        AVC->>PQ: PES A bytes += 170
+        PQ-->>AVC: bytes=170
+        AVC->>AVC: bytes.Index finds 00 00 01<br/>write start code as one slice
+        AVC->>AVC: beginNAL()<br/>nalState=Header, patternLen=0
+        AVC->>AVC: Read NAL header 65<br/>nalState=Protected
+        AVC->>AVC: Bulk-copy first 49 NAL bytes into pattern[49]
+        AVC->>C: Reset()
+        C->>C: New CBC encrypter with initial IV
+        C-->>AVC: nil
+        AVC->>C: CryptBlocks(pattern[32:48])
+        C->>C: Encrypt one 16-byte block in place
+        C-->>AVC: nil
+        AVC->>E: Append(pattern[0:49])
+        E->>E: Scan for 00 00 pairs and reapply EPB
+        E-->>AVC: escaped probe slice
+        AVC->>AVC: nalEncrypted=true<br/>patternLen=0, skip=143
+        AVC->>E: Append(remaining 117-byte clear skip slice)
+        E-->>AVC: escaped slice, skip=26
+        AVC->>PQ: Consume 170 source bytes
+        PQ-->>AVC: PES A bytes=0
+        AVC->>A: PESPayload(slice chunks totaling 170 bytes)
+        A->>TP: WritePESPayload(170 bytes)
+        TP->>TP: writePESBytes()
+        TP->>TP: 14-byte header + 170 ES = 184<br/>queue output packet OA0, CC=0
+        TP->>TP: flushPayloadPacket()<br/>cc becomes 1, current reset
+        TP-->>A: nil
+        A-->>AVC: nil
+        AVC-->>PC: nil
+        PC->>PC: payloadRemaining stays -1
+        PC-->>MS: nil
+
+        MS->>A: align()
+        A->>TP: TakePackets()
+        TP-->>A: OA0
+        A->>A: Match OA0 to T2<br/>hold T2 as pending
+        A-->>MS: completed=[]
+        MS-->>R: completed=[], nil
+        R->>R: commit(empty)
+        R-->>API: nil
+        Note over OA,Q: T2 is reserved but not committed yet
+    end
+
+    rect rgba(0,0,0,0)
+        Note over API,W: T3 / A1 ends with 00 00
+
+        API->>D: NextPacket()
+        D->>D: Parse header PID=0x0100<br/>PUSI=false, CC=1, payload=184
+        D-->>API: T3 A1, nil
+        API->>R: Consume(T3 A1)
+        R->>OA: Reserve()
+        OA->>Q: Reserve()
+        Q->>Q: Append unresolved slot 3
+        Q-->>OA: token T3
+        OA-->>R: token T3
+        R->>MS: Active()
+        MS-->>R: true
+        R->>MS: Consume(T3, A1)
+
+        MS->>A: registerInputPacket(T3, A1)
+        A->>A: clonePacketMetadata(A1)<br/>CC=1, hasPayload=true, adaptation=nil
+        A->>TP: SetNextPacketAdaptationField(nil)
+        TP-->>A: nil, ignored
+        A->>A: tokens += T3
+        A-->>MS: nil
+
+        MS->>PC: Consume(PUSI=false, payload A1)
+        PC->>AVC: PESPayload(182 × AA + 00 00)
+        AVC->>PQ: PES A bytes += 184
+        PQ-->>AVC: bytes=184
+        AVC->>AVC: No start code in slice<br/>separate trailing zeroRun=2
+        AVC->>E: Append first 26-byte skip slice
+        E-->>AVC: 26 bytes, skip=0
+        AVC->>AVC: Bulk-copy next 16 bytes into pattern[0:16]
+        AVC->>C: CryptBlocks(pattern[0:16])
+        C->>C: Continue CBC chain and encrypt in place
+        C-->>AVC: nil
+        AVC->>E: Append encrypted block
+        E-->>AVC: 16 escaped bytes
+        AVC->>E: Append remaining 140-byte skip slice
+        E-->>AVC: 140 bytes, skip=4
+        AVC->>PQ: Consume 182 source bytes
+        PQ-->>AVC: bytes=2 for unresolved zeros
+        AVC->>A: PESPayload(slice chunks totaling 182 bytes)
+        A->>TP: WritePESPayload(182 bytes)
+        TP->>TP: Current output packet has 182/184 bytes
+        TP-->>A: nil
+        A-->>AVC: nil
+        AVC-->>PC: nil
+        PC-->>MS: nil
+
+        Note over AVC,TP: The two zeros are not emitted yet.<br/>Output packet OA1 cannot be completed<br/>until the first byte of T4 arrives.
+
+        MS->>A: align()
+        A->>TP: TakePackets()
+        TP-->>A: empty
+        A->>A: Release held T2 because T3 exists
+        A-->>MS: completed=[T2 → OA0]
+        MS-->>R: completed=[T2 → OA0], nil
+        R->>R: commit(completed)
+        R->>OA: Commit(T2, OA0)
+        OA->>Q: Commit(T2, [OA0])
+        Q->>Q: Mark slot T2 ready
+        Q-->>OA: nil
+        OA->>Q: Drain(write)
+        Q->>Q: Remove ready prefix T2<br/>T3 stays unresolved
+        Q-->>OA: [OA0]
+        OA->>M: WritePacket(OA0)
+        M->>W: Write(serialized 188 bytes)
+        W-->>M: 188, nil
+        M-->>OA: 188, nil
+        OA-->>R: nil
+        R-->>API: nil
+
+        Note over OA,Q: T3 remains unresolved
+    end
+
+    rect rgba(0,0,0,0)
+        Note over API,W: T4 / A2 starts with 03 01
+
+        API->>D: NextPacket()
+        D->>D: Parse header PID=0x0100<br/>PUSI=false, CC=2, payload=40<br/>adaptation contains stuffing only
+        D-->>API: T4 A2, nil
+        API->>R: Consume(T4 A2)
+        R->>OA: Reserve()
+        OA->>Q: Reserve()
+        Q->>Q: Append unresolved slot 4
+        Q-->>OA: token T4
+        OA-->>R: token T4
+        R->>MS: Active()
+        MS-->>R: true
+        R->>MS: Consume(T4, A2)
+
+        MS->>A: registerInputPacket(T4, A2)
+        A->>A: clonePacketMetadata(A2)
+        A->>A: HasAdaptationFieldData=false<br/>drop stuffing-only adaptation
+        A->>TP: SetNextPacketAdaptationField(nil)
+        TP-->>A: nil, ignored
+        A->>A: tokens += T4
+        A-->>MS: nil
+
+        MS->>PC: Consume(PUSI=false, payload A2)
+        PC->>AVC: PESPayload(03 01 + 38 × AA)
+        AVC->>PQ: PES A bytes += 40
+        PQ-->>AVC: bytes=42
+        AVC->>AVC: Leading 03 proves zeroRun is NAL data<br/>writeNALZeros(2), zeroRun=0
+        AVC->>E: Append(00 00 + 03 01) as bulk skip data
+        E->>E: Previous output reaches 00 00<br/>insert EPB 03 before original 03
+        E-->>AVC: 00 00 03 03 01<br/>skip=0
+        AVC->>AVC: Bulk-copy next 16 × AA into pattern
+        AVC->>C: CryptBlocks(pattern[0:16])
+        C->>C: Continue CBC chain and encrypt in place
+        C-->>AVC: nil
+        AVC->>E: Append encrypted block and remaining skip slice
+        E-->>AVC: 38 transformed AA bytes<br/>skip=122
+        AVC->>PQ: Consume all 42 source bytes
+        PQ-->>AVC: PES A bytes=0
+        AVC->>A: PESPayload(chunks totaling 00 00 03 03 01 + 38 × AA)
+        A->>TP: WritePESPayload(43 bytes)
+
+        TP->>TP: First 2 zeros fill OA1 to 184 bytes
+        TP->>TP: flushPayloadPacket()<br/>queue OA1, CC=1 → 2
+        TP->>TP: Buffer remaining 41 bytes<br/>OA2 starts 03 03 01...
+        TP-->>A: nil
+        A-->>AVC: nil
+        AVC-->>PC: nil
+        PC-->>MS: nil
+
+        Note over TP: Output packet boundary is:<br/>OA1 ends 00 00<br/>OA2 starts 03 03 01<br/>Input 03 was duplicated by ebspEscaper
+
+        MS->>A: align()
+        A->>TP: TakePackets()
+        TP-->>A: OA1
+        A->>A: Match OA1 to T3<br/>hold T3 pending
+        A->>A: tokens now [T4]
+        A-->>MS: completed=[]
+        MS-->>R: completed=[], nil
+        R->>R: commit(empty)
+        R-->>API: nil
+        Note over OA,Q: T3 and T4 remain globally unresolved
+    end
+
+    rect rgba(0,0,0,0)
+        Note over API,W: T5 / B0 starts PES B and second NAL
+
+        API->>D: NextPacket()
+        D->>D: Parse header PID=0x0100<br/>PUSI=true, CC=3, payload=184
+        D-->>API: T5 B0, nil
+        API->>R: Consume(T5 B0)
+        R->>OA: Reserve()
+        OA->>Q: Reserve()
+        Q->>Q: Append unresolved slot 5
+        Q-->>OA: token T5
+        OA-->>R: token T5
+        R->>MS: Active()
+        MS-->>R: true
+        R->>MS: Consume(T5, B0)
+
+        MS->>A: registerInputPacket(T5, B0)
+        A->>A: clonePacketMetadata(B0)<br/>CC=3, hasPayload=true, adaptation=nil
+        A->>A: pendingPES += PES B
+        A->>A: tokens += T5<br/>tokens now [T4,T5]
+        A-->>MS: nil
+
+        MS->>PC: Consume(PUSI=true, payload B0)
+        PC->>PC: Existing PES A is active<br/>finish(A) before opening B
+        PC->>AVC: PESEnd(A)
+        AVC->>PQ: Mark PES A ended=true
+        PQ-->>AVC: ended=true, bytes=0
+        AVC->>AVC: finishPES() sees ended && bytes==0
+        AVC->>A: PESEnd(A)
+        A->>TP: EndPES()
+        TP->>TP: current payload length=41
+        TP->>TP: Add adaptation stuffing for 143 bytes
+        TP->>TP: queue OA2, CC=2 → 3<br/>pesOpen=false
+        TP-->>A: nil
+        A-->>AVC: nil
+        AVC->>PQ: Remove PES A
+        PQ-->>AVC: queue empty
+        AVC->>AVC: inputPESOpen=false
+        AVC-->>PC: nil
+
+        PC->>PC: start()<br/>open unbounded PES B
+        PC->>PC: consumeHeader first 9 bytes
+        PC->>PC: headerDataLength=0<br/>headerLength=9, PES length=0
+        PC->>AVC: PESHeader(B)
+        AVC->>AVC: Clone 9-byte header<br/>set PES length to 00 00
+        AVC->>A: PESHeader(B)
+        A->>A: Pop pending metadata B
+        A->>TP: SetNextPacketAdaptationField(nil)
+        TP-->>A: nil, ignored
+        A->>TP: BeginPES(header B)
+        TP->>TP: Buffer 9-byte header<br/>PUSI=true, CC=3
+        TP-->>A: nil
+        A-->>AVC: nil
+        AVC->>PQ: Append PES B<br/>bytes=0, started=true, ended=false
+        PQ-->>AVC: queued
+        AVC->>AVC: inputPESOpen=true
+        AVC-->>PC: nil
+
+        PC->>AVC: PESPayload(ES B[0:175])
+        AVC->>PQ: PES B bytes += 175
+        PQ-->>AVC: bytes=175
+        AVC->>AVC: bytes.Index finds next 00 00 01
+        AVC->>AVC: finishNAL(A)
+        AVC->>AVC: patternLen=0<br/>nothing left to write
+        AVC->>AVC: write start code as one clear slice
+        AVC->>AVC: beginNAL(B), nalState=Header
+        AVC->>AVC: Read NAL header 65<br/>nalState=Protected
+        AVC->>AVC: Bulk-copy 49-byte probe into pattern
+        AVC->>C: Reset()
+        C->>C: Restore initial IV for NAL B
+        C-->>AVC: nil
+        AVC->>C: CryptBlocks(NAL B[32:48])
+        C->>C: Encrypt one 16-byte block in place
+        C-->>AVC: nil
+        AVC->>E: Append probe and 122-byte skip slices
+        E-->>AVC: 171 NAL bytes<br/>skip=21
+        AVC->>PQ: Consume all 175 source bytes
+        PQ-->>AVC: PES B bytes=0
+        AVC->>A: PESPayload(slice chunks totaling 175 bytes)
+        A->>TP: WritePESPayload(175 bytes)
+        TP->>TP: 9-byte header + 175 ES = 184<br/>queue OB0, CC=3
+        TP->>TP: cc becomes 4, current reset
+        TP-->>A: nil
+        A-->>AVC: nil
+        AVC-->>PC: nil
+        PC-->>MS: nil
+
+        MS->>A: align()
+        A->>TP: TakePackets()
+        TP-->>A: OA2, OB0
+
+        A->>A: Release pending T3 = OA1
+        A->>A: Match OA2 to T4
+        A->>A: Match OB0 to T5<br/>hold T5 pending
+        A->>A: tokens become empty
+        A-->>MS: completed=[T3 → OA1, T4 → OA2]
+        MS-->>R: completed slots, nil
+        R->>R: commit(completed)
+
+        loop Commit T3 and T4
+            R->>OA: Commit(slot)
+            OA->>Q: Commit(token, packets)
+            Q->>Q: Mark token ready
+            Q-->>OA: nil
+            OA->>Q: Drain(write)
+            Q-->>OA: Ready packet in global order
+            OA->>M: WritePacket(packet)
+            M->>W: Write(serialized 188 bytes)
+            W-->>M: 188, nil
+            M-->>OA: 188, nil
+            OA-->>R: nil
+        end
+        R-->>API: nil
+    end
+
+    rect rgba(0,0,0,0)
+        Note over API,W: T6 / B1 ends with 00 00
+
+        API->>D: NextPacket()
+        D->>D: Parse header PID=0x0100<br/>PUSI=false, CC=4, payload=184
+        D-->>API: T6 B1, nil
+        API->>R: Consume(T6 B1)
+        R->>OA: Reserve()
+        OA->>Q: Reserve()
+        Q->>Q: Append unresolved slot 6
+        Q-->>OA: token T6
+        OA-->>R: token T6
+        R->>MS: Active()
+        MS-->>R: true
+        R->>MS: Consume(T6, B1)
+
+        MS->>A: registerInputPacket(T6, B1)
+        A->>A: clonePacketMetadata(B1)<br/>CC=4, hasPayload=true, adaptation=nil
+        A->>TP: SetNextPacketAdaptationField(nil)
+        TP-->>A: nil, ignored
+        A->>A: tokens += T6
+        A-->>MS: nil
+
+        MS->>PC: Consume(PUSI=false, payload B1)
+        PC->>AVC: PESPayload(182 × AA + 00 00)
+        AVC->>PQ: PES B bytes += 184
+        PQ-->>AVC: bytes=184
+        AVC->>AVC: No start code<br/>separate trailing zeroRun=2
+        AVC->>E: Append first 21-byte skip slice
+        E-->>AVC: 21 bytes, skip=0
+        AVC->>AVC: Bulk-copy next 16 bytes into pattern
+        AVC->>C: CryptBlocks(full pattern block)
+        C->>C: Continue CBC chain and encrypt in place
+        C-->>AVC: nil
+        AVC->>E: Append ciphertext and next 144-byte skip slice
+        E-->>AVC: 160 bytes, skip=0
+        AVC->>AVC: Copy final AA into pattern[0]<br/>patternLen=1, emit nothing
+        AVC->>PQ: Consume 181 source bytes
+        PQ-->>AVC: bytes=3<br/>one buffered AA + two unresolved zeros
+        AVC->>A: PESPayload(slice chunks totaling 181 bytes)
+        A->>TP: WritePESPayload(181 bytes)
+        TP->>TP: Current OB1 has 181/184 bytes
+        TP-->>A: nil
+        A-->>AVC: nil
+        AVC-->>PC: nil
+        PC-->>MS: nil
+
+        MS->>A: align()
+        A->>TP: TakePackets()
+        TP-->>A: empty
+        A->>A: Release pending T5 = OB0
+        A-->>MS: completed=[T5 → OB0]
+        MS-->>R: completed=[T5 → OB0], nil
+        R->>R: commit(completed)
+        R->>OA: Commit(T5, OB0)
+        OA->>Q: Commit(T5, [OB0])
+        Q->>Q: Mark slot T5 ready
+        Q-->>OA: nil
+        OA->>Q: Drain(write)
+        Q->>Q: Remove T5 ready prefix<br/>T6 stays unresolved
+        Q-->>OA: [OB0]
+        OA->>M: WritePacket(OB0)
+        M->>W: Write(serialized 188 bytes)
+        W-->>M: 188, nil
+        M-->>OA: 188, nil
+        OA-->>R: nil
+        R-->>API: nil
+
+        Note over OA,Q: T6 remains unresolved while one AA and<br/>the trailing zeros wait for the rest of the AES block
+    end
+
+    rect rgba(0,0,0,0)
+        Note over API,W: T7 / B2 starts with real payload byte 07
+
+        API->>D: NextPacket()
+        D->>D: Parse header PID=0x0100<br/>PUSI=false, CC=5, payload=40<br/>adaptation contains stuffing only
+        D-->>API: T7 B2, nil
+        API->>R: Consume(T7 B2)
+        R->>OA: Reserve()
+        OA->>Q: Reserve()
+        Q->>Q: Append unresolved slot 7
+        Q-->>OA: token T7
+        OA-->>R: token T7
+        R->>MS: Active()
+        MS-->>R: true
+        R->>MS: Consume(T7, B2)
+
+        MS->>A: registerInputPacket(T7, B2)
+        A->>A: clonePacketMetadata(B2)
+        A->>A: HasAdaptationFieldData=false<br/>drop stuffing-only adaptation
+        A->>TP: SetNextPacketAdaptationField(nil)
+        TP-->>A: nil, ignored
+        A->>A: tokens += T7
+        A-->>MS: nil
+
+        MS->>PC: Consume(PUSI=false, payload B2)
+        PC->>AVC: PESPayload(07 + 39 × AA)
+        AVC->>PQ: PES B bytes += 40
+        PQ-->>AVC: bytes=43
+        AVC->>AVC: Leading 07 proves zeroRun is NAL data<br/>bulk-copy 00 00 into pattern
+        AVC->>AVC: Bulk-copy 07 + 12 × AA<br/>patternLen reaches 16
+        Note over AVC,C: AES plaintext block is<br/>AA 00 00 07 + 12 × AA
+        AVC->>C: CryptBlocks(pattern[0:16])
+        C->>C: Continue CBC chain and encrypt in place
+        C-->>AVC: nil
+        AVC->>E: Append 16-byte ciphertext
+        E-->>AVC: 16 bytes, no extra EPB
+        AVC->>E: Append remaining 27-byte skip slice
+        E-->>AVC: 27 bytes, skip=117
+        AVC->>PQ: Consume all 43 pending source bytes
+        PQ-->>AVC: PES B bytes=0
+        AVC->>A: PESPayload(slice chunks totaling 43 transformed bytes)
+        A->>TP: WritePESPayload(43 bytes)
+
+        TP->>TP: First 3 ciphertext bytes fill OB1
+        TP->>TP: flushPayloadPacket()<br/>queue OB1, CC=4 → 5
+        TP->>TP: Buffer remaining 40 bytes in OB2
+        TP-->>A: nil
+        A-->>AVC: nil
+        AVC-->>PC: nil
+        PC-->>MS: nil
+
+        Note over TP: Input boundary was 00 00 then 07<br/>All three bytes are encrypted inside one AES block.<br/>Output boundary now cuts through ciphertext.
+
+        MS->>A: align()
+        A->>TP: TakePackets()
+        TP-->>A: OB1
+        A->>A: Match OB1 to T6<br/>hold T6 pending
+        A->>A: tokens now [T7]
+        A-->>MS: completed=[]
+        MS-->>R: completed=[], nil
+        R->>R: commit(empty)
+        R-->>API: nil
+        Note over OA,Q: T6 and T7 remain unresolved until Flush
+    end
+
+    rect rgba(0,0,0,0)
+        Note over API,W: EOF closes PES B and releases the final slots
+
+        API->>D: NextPacket()
+        D-->>API: nil, ErrNoMorePackets
+        API->>R: Flush()
+        R->>MS: Flush()
+
+        MS->>PC: Flush(AVC)
+        PC->>PC: active=true<br/>header complete, payloadRemaining=-1
+        PC->>PC: finish(B)
+        PC->>AVC: PESEnd(B)
+        AVC->>PQ: Mark PES B ended=true
+        PQ-->>AVC: ended=true, bytes=0
+        AVC->>AVC: finishPES() sees ended && bytes==0
+        AVC->>A: PESEnd(B)
+        A->>TP: EndPES()
+        TP->>TP: current payload length=40
+        TP->>TP: Add adaptation stuffing for 144 bytes
+        TP->>TP: queue OB2, CC=5 → 6<br/>pesOpen=false
+        TP-->>A: nil
+        A-->>AVC: nil
+        AVC->>PQ: Remove PES B
+        PQ-->>AVC: queue empty
+        AVC->>AVC: inputPESOpen=false
+        AVC-->>PC: nil
+        PC->>PC: active=false<br/>clear PES header state
+        PC-->>MS: nil
+
+        MS->>AVC: Flush()
+        AVC->>AVC: nalState=Protected<br/>finishNAL(B)
+        AVC->>AVC: patternLen=0<br/>no leftover bytes
+        AVC->>AVC: nalState=None
+        AVC->>AVC: zeroRun=0<br/>finishPES sees empty queue
+        AVC-->>MS: nil
+
+        MS->>A: flush()
+        A->>TP: Flush()
+        TP->>TP: Verify pesOpen=false<br/>no current payload or metadata
+        TP-->>A: nil
+        A->>A: align()
+        A->>TP: TakePackets()
+        TP-->>A: OB2
+
+        A->>A: Release pending T6 = OB1
+        A->>A: Match OB2 to T7
+        A->>A: Force final pending T7 out
+        A-->>MS: T6 = OB1, T7 = OB2
+        MS-->>R: completed=[T6 → OB1, T7 → OB2], nil
+        R->>R: commit(completed)
+
+        loop Commit T6 and T7
+            R->>OA: Commit(slot)
+            OA->>Q: Commit(token, packets)
+            Q->>Q: Mark token ready
+            Q-->>OA: nil
+            OA->>Q: Drain(write)
+            Q-->>OA: Ready packet in global order
+            OA->>M: WritePacket(packet)
+            M->>W: Write(serialized 188 bytes)
+            W-->>M: 188, nil
+            M-->>OA: 188, nil
+            OA-->>R: nil
+        end
+
+        R->>PMT: Flush()
+        PMT->>PMT: Verify pending PMT list is empty
+        PMT-->>R: nil
+        R->>OA: Flush()
+        OA->>Q: Drain(write)
+        Q-->>OA: no ready entries
+        OA->>Q: Len()
+        Q-->>OA: 0
+        OA-->>R: nil
+        R-->>API: nil
+        API-->>API: process returns nil
+    end
+
+    Note over API,W: Final output contains 8 TS packets<br/>PAT + patched PMT + 3 packets for PES A + 3 packets for PES B
+    Note over API,W: PES A input split is 00 00 then 03 01<br/>03 stays clear<br/>ebspEscaper output is 00 00 then 03 03 01
+    Note over API,W: PES B input split is 00 00 then 07<br/>AA 00 00 07 enters one AES block and becomes ciphertext
+    Note over API,W: In both cases pendingPES.bytes keeps the exact source ownership<br/>while zeroRun or pattern delays output, so boundary callbacks are not needed
