@@ -31,11 +31,8 @@ type pendingPMT struct {
 type pmtTransformer struct {
 	collector      *packets.PMTCollector
 	inputEncrypted bool
-
-	// Callback to invoke when PMT is ready to be emitted
-	complete func(completedSlot) error
-
-	patches map[uint16]pmtsignal.Patch
+	output         *outputAssembler
+	patches        map[uint16]pmtsignal.Patch
 
 	// Since there may be multiple PMT packets in the chunk, we need to buffer them all
 	// if we are still not ready to emit the PMT.
@@ -43,14 +40,11 @@ type pmtTransformer struct {
 	initialized bool
 }
 
-func newPMTTransformer(
-	inputEncrypted bool,
-	complete func(completedSlot) error,
-) *pmtTransformer {
+func newPMTTransformer(inputEncrypted bool, output *outputAssembler) *pmtTransformer {
 	return &pmtTransformer{
 		collector:      packets.NewPMTCollector(1),
 		inputEncrypted: inputEncrypted,
-		complete:       complete,
+		output:         output,
 		patches:        make(map[uint16]pmtsignal.Patch),
 	}
 }
@@ -65,10 +59,7 @@ func (p *pmtTransformer) Consume(
 	}
 
 	if !found {
-		return nil, p.complete(completedSlot{
-			token:   token,
-			packets: []*astits.Packet{astits.ClonePacket(packet)},
-		})
+		return nil, p.output.CommitOriginal(token, packet)
 	}
 
 	streams := section.Syntax.Data.PMT.ElementaryStreams
@@ -85,7 +76,7 @@ func (p *pmtTransformer) Consume(
 
 	p.pending = append(p.pending, pendingPMT{
 		token:   token,
-		packet:  astits.ClonePacket(packet),
+		packet:  p.output.copyPacket(packet),
 		section: section,
 	})
 	if err := p.completeReady(); err != nil {
@@ -148,23 +139,18 @@ func (p *pmtTransformer) completeReady() error {
 			patch(stream)
 		}
 
-		output := pending.packet
 		if len(p.patches) != 0 {
 			pending.section.Syntax.Header.VersionNumber = (pending.section.Syntax.Header.VersionNumber + 1) & 0x1F
-			var err error
-			output, err = astits.PacketizePSISection(pending.packet, pending.section)
-			if err != nil {
+			if err := pending.packet.SetPSISection(pending.section); err != nil {
 				return fmt.Errorf("packetize PMT: %w", err)
 			}
 		}
-		if err := p.complete(completedSlot{
-			token:   pending.token,
-			packets: []*astits.Packet{output},
-		}); err != nil {
+		if err := p.output.Commit(newCompletedSlot(pending.token, pending.packet)); err != nil {
 			return err
 		}
 	}
-	p.pending = nil
+	clear(p.pending)
+	p.pending = p.pending[:0]
 	return nil
 }
 

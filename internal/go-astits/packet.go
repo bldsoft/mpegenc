@@ -1,8 +1,10 @@
 package astits
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 
 	"github.com/asticode/go-astikit"
 )
@@ -20,6 +22,8 @@ const (
 	mpegTsPacketHeaderSize = 3
 	pcrBytesSize           = 6
 )
+
+var packetStuffing = bytes.Repeat([]byte{0xff}, MpegTsPacketSize)
 
 var errSkippedPacket = errors.New("astits: skipped packet")
 
@@ -78,22 +82,15 @@ type PacketAdaptationExtensionField struct {
 }
 
 func ClonePacket(packet *Packet) *Packet {
-	cloned := *packet
-	cloned.Payload = append([]byte(nil), packet.Payload...)
-	if packet.AdaptationField == nil {
-		return &cloned
-	}
+	cloned := new(Packet)
+	cloned.CopyFrom(packet)
+	return cloned
+}
 
-	cloned.AdaptationField = CloneAdaptationFieldWithoutStuffing(packet.AdaptationField)
-	cloned.AdaptationField.Length = packet.AdaptationField.Length
-	cloned.AdaptationField.StuffingLength = packet.AdaptationField.StuffingLength
-	cloned.AdaptationField.IsOneByteStuffing = packet.AdaptationField.IsOneByteStuffing
-	cloned.AdaptationField.TransportPrivateDataLength = packet.AdaptationField.TransportPrivateDataLength
-	if packet.AdaptationField.AdaptationExtensionField != nil {
-		cloned.AdaptationField.AdaptationExtensionField.Length =
-			packet.AdaptationField.AdaptationExtensionField.Length
-	}
-	return &cloned
+func (p *Packet) CopyFrom(src *Packet) {
+	p.Header = src.Header
+	p.Payload = append(p.Payload[:0], src.Payload...)
+	p.AdaptationField = CloneAdaptationField(src.AdaptationField)
 }
 
 const maxPacketAdaptationFieldSize = MpegTsPacketSize - 4
@@ -111,19 +108,12 @@ func HasAdaptationFieldData(field *PacketAdaptationField) bool {
 		field.HasAdaptationExtensionField)
 }
 
-// CloneAdaptationFieldWithoutStuffing deep-copies semantic adaptation metadata
-// and clears parsed lengths and output stuffing.
-func CloneAdaptationFieldWithoutStuffing(
-	field *PacketAdaptationField,
-) *PacketAdaptationField {
+func CloneAdaptationField(field *PacketAdaptationField) *PacketAdaptationField {
 	if field == nil {
 		return nil
 	}
 
 	cloned := *field
-	cloned.Length = 0
-	cloned.StuffingLength = 0
-	cloned.IsOneByteStuffing = false
 	if field.PCR != nil {
 		pcr := *field.PCR
 		cloned.PCR = &pcr
@@ -132,14 +122,9 @@ func CloneAdaptationFieldWithoutStuffing(
 		opcr := *field.OPCR
 		cloned.OPCR = &opcr
 	}
-	cloned.TransportPrivateData = append(
-		[]byte(nil),
-		field.TransportPrivateData...,
-	)
-	cloned.TransportPrivateDataLength = len(cloned.TransportPrivateData)
+	cloned.TransportPrivateData = bytes.Clone(field.TransportPrivateData)
 	if field.AdaptationExtensionField != nil {
 		extension := *field.AdaptationExtensionField
-		extension.Length = 0
 		if field.AdaptationExtensionField.DTSNextAccessUnit != nil {
 			dts := *field.AdaptationExtensionField.DTSNextAccessUnit
 			extension.DTSNextAccessUnit = &dts
@@ -147,6 +132,16 @@ func CloneAdaptationFieldWithoutStuffing(
 		cloned.AdaptationExtensionField = &extension
 	}
 	return &cloned
+}
+
+func (field *PacketAdaptationField) ClearStuffing() {
+	field.Length = 0
+	field.StuffingLength = 0
+	field.IsOneByteStuffing = false
+	field.TransportPrivateDataLength = len(field.TransportPrivateData)
+	if field.AdaptationExtensionField != nil {
+		field.AdaptationExtensionField.Length = 0
+	}
 }
 
 // AdaptationFieldSizeWithoutStuffing returns the serialized size, including
@@ -157,8 +152,9 @@ func AdaptationFieldSizeWithoutStuffing(
 	if field == nil {
 		return 0
 	}
-	normalized := CloneAdaptationFieldWithoutStuffing(field)
-	return 1 + int(calcPacketAdaptationFieldLength(normalized))
+	normalized := *field
+	normalized.StuffingLength = 0
+	return 1 + int(calcPacketAdaptationFieldLength(&normalized))
 }
 
 // AdaptationFieldWithSize returns a deep copy padded to totalSize serialized
@@ -171,24 +167,32 @@ func AdaptationFieldWithSize(
 		return NewStuffingAdaptationField(totalSize)
 	}
 
-	cloned := CloneAdaptationFieldWithoutStuffing(field)
-	minimum := AdaptationFieldSizeWithoutStuffing(cloned)
+	cloned := CloneAdaptationField(field)
+	if err := cloned.SetSize(totalSize); err != nil {
+		return nil, err
+	}
+	return cloned, nil
+}
+
+func (field *PacketAdaptationField) SetSize(totalSize int) error {
+	minimum := AdaptationFieldSizeWithoutStuffing(field)
 	if totalSize < minimum {
-		return nil, fmt.Errorf(
+		return fmt.Errorf(
 			"astits: adaptation field requires %d bytes, target size is %d",
 			minimum,
 			totalSize,
 		)
 	}
 	if totalSize > maxPacketAdaptationFieldSize {
-		return nil, fmt.Errorf(
+		return fmt.Errorf(
 			"astits: adaptation field target size %d exceeds maximum %d",
 			totalSize,
 			maxPacketAdaptationFieldSize,
 		)
 	}
-	cloned.StuffingLength = totalSize - minimum
-	return cloned, nil
+	field.ClearStuffing()
+	field.StuffingLength = totalSize - minimum
+	return nil
 }
 
 // NewStuffingAdaptationField returns an adaptation field that occupies exactly
@@ -210,7 +214,8 @@ func NewStuffingAdaptationField(
 }
 
 // parsePacket parses a packet
-func parsePacket(i *astikit.BytesIterator, s PacketSkipper) (p *Packet, err error) {
+func (pb *packetBuffer) parsePacket() (p *Packet, err error) {
+	i := astikit.NewBytesIterator(pb.raw)
 	// Get next byte
 	var b byte
 	if b, err = i.NextByte(); err != nil {
@@ -224,8 +229,8 @@ func parsePacket(i *astikit.BytesIterator, s PacketSkipper) (p *Packet, err erro
 		return
 	}
 
-	// Create packet
-	p = &Packet{}
+	pb.packet = Packet{}
+	p = &pb.packet
 
 	// In case packet size is bigger than 188 bytes, we don't care for the first bytes
 	i.Seek(i.Len() - MpegTsPacketSize + 1)
@@ -239,21 +244,25 @@ func parsePacket(i *astikit.BytesIterator, s PacketSkipper) (p *Packet, err erro
 
 	// Parse adaptation field
 	if p.Header.HasAdaptationField {
-		if p.AdaptationField, err = parsePacketAdaptationField(i); err != nil {
+		pb.adaptation = PacketAdaptationField{}
+		p.AdaptationField = &pb.adaptation
+		if err = parsePacketAdaptationField(i, p.AdaptationField); err != nil {
 			err = fmt.Errorf("astits: parsing packet adaptation field failed: %w", err)
 			return
 		}
 	}
 
 	// Skip packet
-	if s != nil && s(p) {
+	if pb.skip != nil && pb.skip(p) {
 		return nil, errSkippedPacket
 	}
 
 	// Build payload
 	if p.Header.HasPayload {
-		i.Seek(payloadOffset(offsetStart, p.Header, p.AdaptationField))
-		p.Payload = i.Dump()
+		offset := payloadOffset(offsetStart, p.Header, p.AdaptationField)
+		if offset < len(pb.raw) {
+			p.Payload = pb.raw[offset:]
+		}
 	}
 	return
 }
@@ -290,10 +299,7 @@ func parsePacketHeader(i *astikit.BytesIterator) (h PacketHeader, err error) {
 }
 
 // parsePacketAdaptationField parses the packet adaptation field
-func parsePacketAdaptationField(i *astikit.BytesIterator) (a *PacketAdaptationField, err error) {
-	// Create adaptation field
-	a = &PacketAdaptationField{}
-
+func parsePacketAdaptationField(i *astikit.BytesIterator, a *PacketAdaptationField) (err error) {
 	// Get next byte
 	var b byte
 	if b, err = i.NextByte(); err != nil {
@@ -458,65 +464,54 @@ func parsePCR(i *astikit.BytesIterator) (cr *ClockReference, err error) {
 	return
 }
 
-func writePacket(w *astikit.BitsWriter, p *Packet, targetPacketSize int) (written int, retErr error) {
-	if retErr = w.Write(uint8(syncByte)); retErr != nil {
-		return
-	}
-	written += 1
-
-	n, retErr := writePacketHeader(w, p.Header)
-	if retErr != nil {
-		return
-	}
-	written += n
-
+func (m *Muxer) writePacket(w io.Writer, p *Packet) (int, error) {
+	m.packetBuf.Reset()
+	out := m.packetBuf.AvailableBuffer()[:1+mpegTsPacketHeaderSize]
+	out[0] = syncByte
+	writePacketHeader(out[1:], p.Header)
 	if p.Header.HasAdaptationField {
-		n, retErr = writePacketAdaptationField(w, p.AdaptationField)
-		if retErr != nil {
-			return
+		m.packetBuf.Write(out)
+		if _, err := writePacketAdaptationField(m.packetWriter, p.AdaptationField); err != nil {
+			return 0, err
 		}
-		written += n
+		out = m.packetBuf.Bytes()
 	}
-
-	if targetPacketSize-written < len(p.Payload) {
-		return 0, fmt.Errorf(
-			"writePacket: can't write %d bytes of payload: only %d is available",
-			len(p.Payload),
-			targetPacketSize-written,
-		)
+	available := m.packetSize - len(out)
+	if available < len(p.Payload) {
+		return 0, fmt.Errorf("writePacket: can't write %d bytes of payload: only %d is available", len(p.Payload), available)
 	}
-
 	if p.Header.HasPayload {
-		retErr = w.Write(p.Payload)
-		if retErr != nil {
-			return
-		}
-		written += len(p.Payload)
+		out = append(out, p.Payload...)
 	}
-
-	for written < targetPacketSize {
-		if retErr = w.Write(uint8(0xff)); retErr != nil {
-			return
-		}
-		written++
+	if len(out) < m.packetSize {
+		out = append(out, packetStuffing[:m.packetSize-len(out)]...)
 	}
-
-	return written, nil
+	n, err := w.Write(out)
+	if n != len(out) && err == nil {
+		err = io.ErrShortWrite
+	}
+	return n, err
 }
 
-func writePacketHeader(w *astikit.BitsWriter, h PacketHeader) (written int, retErr error) {
-	b := astikit.NewBitsWriterBatch(w)
-
-	b.Write(h.TransportErrorIndicator)
-	b.Write(h.PayloadUnitStartIndicator)
-	b.Write(h.TransportPriority)
-	b.WriteN(h.PID, 13)
-	b.WriteN(h.TransportScramblingControl, 2)
-	b.Write(h.HasAdaptationField) // adaptation_field_control higher bit
-	b.Write(h.HasPayload)         // adaptation_field_control lower bit
-	b.WriteN(h.ContinuityCounter, 4)
-
-	return mpegTsPacketHeaderSize, b.Err()
+func writePacketHeader(dst []byte, h PacketHeader) {
+	dst[0] = byte(h.PID>>8) & 0x1f
+	if h.TransportErrorIndicator {
+		dst[0] |= 0x80
+	}
+	if h.PayloadUnitStartIndicator {
+		dst[0] |= 0x40
+	}
+	if h.TransportPriority {
+		dst[0] |= 0x20
+	}
+	dst[1] = byte(h.PID)
+	dst[2] = h.TransportScramblingControl<<6 | h.ContinuityCounter&0x0f
+	if h.HasPayload {
+		dst[2] |= 0x10
+	}
+	if h.HasAdaptationField {
+		dst[2] |= 0x20
+	}
 }
 
 func writePCR(w *astikit.BitsWriter, cr *ClockReference) (int, error) {
@@ -612,9 +607,9 @@ func writePacketAdaptationField(w *astikit.BitsWriter, af *PacketAdaptationField
 	}
 
 	// stuffing
-	for i := 0; i < af.StuffingLength; i++ {
-		b.Write(uint8(0xff))
-		bytesWritten++
+	if af.StuffingLength > 0 {
+		b.WriteBytesN(packetStuffing, af.StuffingLength, 0xff)
+		bytesWritten += af.StuffingLength
 	}
 
 	retErr = b.Err()

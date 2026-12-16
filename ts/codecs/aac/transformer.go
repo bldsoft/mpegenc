@@ -1,8 +1,10 @@
 package aac
 
 import (
+	"bytes"
 	"fmt"
 
+	"github.com/bldsoft/mpegenc/internal/utils"
 	"github.com/bldsoft/mpegenc/sampleaes"
 	"github.com/bldsoft/mpegenc/ts/internal/pmtsignal"
 	"github.com/bldsoft/mpegenc/ts/packets"
@@ -16,7 +18,7 @@ type Transformer struct {
 	signal pmtsignal.Signal
 
 	inputPESOpen bool
-	buffer       []byte
+	buffer       bytes.Buffer
 	pes          []pendingPES
 	configSent   bool
 }
@@ -52,7 +54,7 @@ func (t *Transformer) PESPayload(payload []byte) error {
 	if !t.inputPESOpen {
 		return fmt.Errorf("AAC transformer: payload outside PES")
 	}
-	t.buffer = append(t.buffer, payload...)
+	t.buffer.Write(payload)
 	t.pes[len(t.pes)-1].bytes += len(payload)
 	return t.processFrames()
 }
@@ -73,7 +75,7 @@ func (t *Transformer) Flush() error {
 	if err := t.processFrames(); err != nil {
 		return err
 	}
-	if len(t.buffer) != 0 {
+	if t.buffer.Len() != 0 {
 		return fmt.Errorf("AAC transformer: truncated ADTS frame")
 	}
 	if err := t.finishPES(); err != nil {
@@ -87,23 +89,24 @@ func (t *Transformer) Flush() error {
 
 func (t *Transformer) processFrames() error {
 	for {
-		if len(t.buffer) < adtsHeaderSize {
+		data := t.buffer.Bytes()
+		if len(data) < adtsHeaderSize {
 			return nil
 		}
-		if t.buffer[0] != 0xFF || t.buffer[1]&0xF0 != 0xF0 {
+		if data[0] != 0xFF || data[1]&0xF0 != 0xF0 {
 			return fmt.Errorf("AAC transformer: ADTS syncword missing")
 		}
 		headerSize := adtsHeaderSize
-		if t.buffer[1]&1 == 0 {
+		if data[1]&1 == 0 {
 			headerSize = 9
 		}
-		if len(t.buffer) < headerSize {
+		if len(data) < headerSize {
 			return nil
 		}
 		if !t.configSent {
-			profile := (t.buffer[2] >> 6) & 0x03
-			samplingFrequencyIndex := (t.buffer[2] >> 2) & 0x0F
-			channelConfiguration := (t.buffer[2]&0x01)<<2 | t.buffer[3]>>6
+			profile := (data[2] >> 6) & 0x03
+			samplingFrequencyIndex := (data[2] >> 2) & 0x0F
+			channelConfiguration := (data[2]&0x01)<<2 | data[3]>>6
 			audioObjectType := profile + 1
 			// TODO Add support for HE-AAC, HE-AACv2
 			if err := t.signal(patchPMT([2]byte{
@@ -114,17 +117,17 @@ func (t *Transformer) processFrames() error {
 			}
 			t.configSent = true
 		}
-		frameSize := int(t.buffer[3]&0x03)<<11 |
-			int(t.buffer[4])<<3 |
-			int(t.buffer[5]>>5)
+		frameSize := int(data[3]&0x03)<<11 |
+			int(data[4])<<3 |
+			int(data[5]>>5)
 		if frameSize < headerSize {
 			return fmt.Errorf("AAC transformer: invalid ADTS frame length %d", frameSize)
 		}
-		if len(t.buffer) < frameSize {
+		if len(data) < frameSize {
 			return nil
 		}
 
-		frame := t.buffer[:frameSize]
+		frame := data[:frameSize]
 		protectedOffset := headerSize + 16
 		if protectedOffset < frameSize {
 			protectedSize := (frameSize - protectedOffset) / 16 * 16
@@ -140,7 +143,7 @@ func (t *Transformer) processFrames() error {
 		if err := t.write(frame); err != nil {
 			return err
 		}
-		t.buffer = t.buffer[frameSize:]
+		t.buffer.Next(frameSize)
 	}
 }
 
@@ -179,8 +182,7 @@ func (t *Transformer) finishPES() error {
 		if err := t.next.PESEnd(); err != nil {
 			return err
 		}
-		t.pes[0] = pendingPES{}
-		t.pes = t.pes[1:]
+		t.pes = utils.DropPrefix(t.pes, 1)
 	}
 	return nil
 }

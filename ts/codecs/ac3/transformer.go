@@ -1,8 +1,10 @@
 package ac3
 
 import (
+	"bytes"
 	"fmt"
 
+	"github.com/bldsoft/mpegenc/internal/utils"
 	"github.com/bldsoft/mpegenc/sampleaes"
 	"github.com/bldsoft/mpegenc/ts/internal/pmtsignal"
 	"github.com/bldsoft/mpegenc/ts/packets"
@@ -61,7 +63,7 @@ type Transformer struct {
 	signal pmtsignal.Signal
 
 	inputPESOpen bool
-	buffer       []byte
+	buffer       bytes.Buffer
 	pes          []pendingPES
 	configSent   bool
 }
@@ -97,7 +99,7 @@ func (t *Transformer) PESPayload(payload []byte) error {
 	if !t.inputPESOpen {
 		return fmt.Errorf("AC-3 transformer: payload outside PES")
 	}
-	t.buffer = append(t.buffer, payload...)
+	t.buffer.Write(payload)
 	t.pes[len(t.pes)-1].bytes += len(payload)
 	return t.processFrames()
 }
@@ -118,7 +120,7 @@ func (t *Transformer) Flush() error {
 	if err := t.processFrames(); err != nil {
 		return err
 	}
-	if len(t.buffer) != 0 {
+	if t.buffer.Len() != 0 {
 		return fmt.Errorf("AC-3 transformer: truncated syncframe")
 	}
 	if err := t.finishPES(); err != nil {
@@ -132,37 +134,38 @@ func (t *Transformer) Flush() error {
 
 func (t *Transformer) processFrames() error {
 	for {
-		if len(t.buffer) < ac3HeaderSize {
+		data := t.buffer.Bytes()
+		if len(data) < ac3HeaderSize {
 			return nil
 		}
-		if t.buffer[0] != 0x0B || t.buffer[1] != 0x77 {
+		if data[0] != 0x0B || data[1] != 0x77 {
 			return fmt.Errorf("AC-3 transformer: syncword missing")
 		}
-		fscod := t.buffer[4] >> 6
-		frmsizecod := t.buffer[4] & 0x3F
+		fscod := data[4] >> 6
+		frmsizecod := data[4] & 0x3F
 		if fscod > 2 || frmsizecod > 37 {
 			return fmt.Errorf("AC-3 transformer: invalid frame size code")
 		}
 		frameSize := int(frameSizeWords[frmsizecod][fscod]) * 2
-		if len(t.buffer) < ac3SetupSize {
+		if len(data) < ac3SetupSize {
 			return nil
 		}
-		if t.buffer[5]>>3 > 8 {
+		if data[5]>>3 > 8 {
 			return fmt.Errorf("AC-3 transformer: unsupported bitstream id")
 		}
 		if !t.configSent {
 			var setup [10]byte
-			copy(setup[:], t.buffer)
+			copy(setup[:], data)
 			if err := t.signal(patchPMT(setup)); err != nil {
 				return err
 			}
 			t.configSent = true
 		}
-		if len(t.buffer) < frameSize {
+		if len(data) < frameSize {
 			return nil
 		}
 
-		frame := t.buffer[:frameSize]
+		frame := data[:frameSize]
 		if frameSize > ac3ClearLead {
 			protectedSize := (frameSize - ac3ClearLead) / 16 * 16
 			if protectedSize > 0 {
@@ -177,7 +180,7 @@ func (t *Transformer) processFrames() error {
 		if err := t.write(frame); err != nil {
 			return err
 		}
-		t.buffer = t.buffer[frameSize:]
+		t.buffer.Next(frameSize)
 	}
 }
 
@@ -216,8 +219,7 @@ func (t *Transformer) finishPES() error {
 		if err := t.next.PESEnd(); err != nil {
 			return err
 		}
-		t.pes[0] = pendingPES{}
-		t.pes = t.pes[1:]
+		t.pes = utils.DropPrefix(t.pes, 1)
 	}
 	return nil
 }

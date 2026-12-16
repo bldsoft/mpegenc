@@ -22,9 +22,10 @@ var (
 )
 
 type Muxer struct {
-	ctx        context.Context
-	w          io.Writer
-	bitsWriter *astikit.BitsWriter
+	ctx          context.Context
+	w            io.Writer
+	packetBuf    bytes.Buffer
+	packetWriter *astikit.BitsWriter
 
 	packetSize             int
 	tablesRetransmitPeriod int // period in PES packets
@@ -116,7 +117,8 @@ func NewMuxer(ctx context.Context, w io.Writer, opts ...func(*Muxer)) *Muxer {
 	}
 
 	m.bufWriter = astikit.NewBitsWriter(astikit.BitsWriterOptions{Writer: &m.buf})
-	m.bitsWriter = astikit.NewBitsWriter(astikit.BitsWriterOptions{Writer: m.w})
+	m.packetBuf.Grow(m.packetSize)
+	m.packetWriter = astikit.NewBitsWriter(astikit.BitsWriterOptions{Writer: &m.packetBuf})
 
 	for _, opt := range opts {
 		opt(m)
@@ -276,7 +278,7 @@ func (m *Muxer) WriteData(d *MuxerData) (int, error) {
 				}
 			}
 
-			n, err = writePacket(m.bitsWriter, &pkt, m.packetSize)
+			n, err = m.WritePacket(&pkt)
 			if err != nil {
 				return bytesWritten, err
 			}
@@ -297,7 +299,7 @@ func (m *Muxer) WriteData(d *MuxerData) (int, error) {
 // Writes given packet to MPEG-TS stream
 // Stuffs with 0xffs if packet turns out to be shorter than target packet length
 func (m *Muxer) WritePacket(p *Packet) (int, error) {
-	return writePacket(m.bitsWriter, p, m.packetSize)
+	return m.writePacket(m.w, p)
 }
 
 func (m *Muxer) retransmitTables(force bool) (int, error) {
@@ -380,7 +382,6 @@ func (m *Muxer) generatePAT() error {
 	}
 
 	m.patBytes.Reset()
-	wPacket := astikit.NewBitsWriter(astikit.BitsWriterOptions{Writer: &m.patBytes})
 
 	pkt := Packet{
 		Header: PacketHeader{
@@ -391,7 +392,7 @@ func (m *Muxer) generatePAT() error {
 		},
 		Payload: m.buf.Bytes(),
 	}
-	if _, err := writePacket(wPacket, &pkt, m.packetSize); err != nil {
+	if _, err := m.writePacket(&m.patBytes, &pkt); err != nil {
 		// FIXME save old PAT and rollback to it here maybe?
 		return err
 	}
@@ -448,7 +449,6 @@ func (m *Muxer) generatePMT() error {
 	}
 
 	m.pmtBytes.Reset()
-	wPacket := astikit.NewBitsWriter(astikit.BitsWriterOptions{Writer: &m.pmtBytes})
 
 	pkt := Packet{
 		Header: PacketHeader{
@@ -459,7 +459,7 @@ func (m *Muxer) generatePMT() error {
 		},
 		Payload: m.buf.Bytes(),
 	}
-	if _, err := writePacket(wPacket, &pkt, m.packetSize); err != nil {
+	if _, err := m.writePacket(&m.pmtBytes, &pkt); err != nil {
 		// FIXME save old PMT and rollback to it here maybe?
 		return err
 	}

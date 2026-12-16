@@ -17,7 +17,8 @@ var testPESHeader = []byte{
 func TestTSPacketizerWritesPES(t *testing.T) {
 	const pid = 0x100
 
-	writer := NewTSPacketizer(pid)
+	var pool PacketPool
+	writer := NewTSPacketizer(pid, &pool)
 	writer.SetContinuityCounter(15)
 	payload := bytes.Repeat([]byte{0xAB}, 369)
 
@@ -31,7 +32,7 @@ func TestTSPacketizerWritesPES(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	packets := writer.TakePackets()
+	packets := writer.Packets()
 	if got, want := len(packets), 3; got != want {
 		t.Fatalf("packet count = %d, want %d", got, want)
 	}
@@ -55,15 +56,22 @@ func TestTSPacketizerWritesPES(t *testing.T) {
 	if !bytes.Equal(reconstructed, wantPayload) {
 		t.Fatal("reconstructed payload differs from input")
 	}
-	if !packets[2].Header.HasAdaptationField {
+	last := packets[2]
+	if !last.Header.HasAdaptationField {
 		t.Fatal("partial packet has no adaptation stuffing")
+	}
+
+	writer.ClearPackets()
+	pool.Release(last)
+	if got := pool.Get(); got != last || got.AdaptationField != nil {
+		t.Fatal("pool must reuse the generated packet without its old adaptation field")
 	}
 }
 
 func TestTSPacketizerSetsAdaptationAfterEarlierPayload(t *testing.T) {
 	const pid = 0x100
 
-	writer := NewTSPacketizer(pid)
+	writer := NewTSPacketizer(pid, &PacketPool{})
 	beforePCR := bytes.Repeat([]byte{0x11}, 176-len(testPESHeader))
 	afterPCR := bytes.Repeat([]byte{0x22}, 10)
 	pcr := &astits.ClockReference{Base: 270_000}
@@ -87,7 +95,7 @@ func TestTSPacketizerSetsAdaptationAfterEarlierPayload(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	packets := writer.TakePackets()
+	packets := writer.Packets()
 	if len(packets) != 2 {
 		t.Fatalf("packet count = %d, want 2", len(packets))
 	}
@@ -102,7 +110,7 @@ func TestTSPacketizerSetsAdaptationAfterEarlierPayload(t *testing.T) {
 func TestTSPacketizerWritesAdaptationOnlyWithoutAdvancingCC(t *testing.T) {
 	const pid = 0x100
 
-	writer := NewTSPacketizer(pid)
+	writer := NewTSPacketizer(pid, &PacketPool{})
 	writer.SetContinuityCounter(8)
 	if err := writer.WriteAdaptationOnly(
 		&astits.PacketAdaptationField{
@@ -122,7 +130,7 @@ func TestTSPacketizerWritesAdaptationOnlyWithoutAdvancingCC(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	packets := writer.TakePackets()
+	packets := writer.Packets()
 	if got, want := len(packets), 2; got != want {
 		t.Fatalf("packet count = %d, want %d", got, want)
 	}
@@ -140,7 +148,7 @@ func TestTSPacketizerWritesAdaptationOnlyWithoutAdvancingCC(t *testing.T) {
 func TestTSPacketizerFlushesBufferedPayloadBeforeAdaptationOnly(t *testing.T) {
 	const pid = 0x100
 
-	writer := NewTSPacketizer(pid)
+	writer := NewTSPacketizer(pid, &PacketPool{})
 	writer.SetContinuityCounter(8)
 	if err := writer.BeginPES(testPESHeader); err != nil {
 		t.Fatal(err)
@@ -163,7 +171,7 @@ func TestTSPacketizerFlushesBufferedPayloadBeforeAdaptationOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	packets := writer.TakePackets()
+	packets := writer.Packets()
 	if got, want := len(packets), 3; got != want {
 		t.Fatalf("packet count = %d, want %d", got, want)
 	}
@@ -192,7 +200,9 @@ func TestTSPacketizerPreservesAllAdaptationMetadata(t *testing.T) {
 	const pid = 0x100
 
 	source := &astits.PacketAdaptationField{
+		Length: 183,
 		AdaptationExtensionField: &astits.PacketAdaptationExtensionField{
+			Length:                 11,
 			DTSNextAccessUnit:      &astits.ClockReference{Base: 45_000},
 			HasLegalTimeWindow:     true,
 			HasPiecewiseRate:       true,
@@ -216,7 +226,9 @@ func TestTSPacketizerPreservesAllAdaptationMetadata(t *testing.T) {
 		TransportPrivateData:              []byte{1, 2, 3},
 		TransportPrivateDataLength:        3,
 	}
-	writer := NewTSPacketizer(pid)
+	want := astits.CloneAdaptationField(source)
+	want.ClearStuffing()
+	writer := NewTSPacketizer(pid, &PacketPool{})
 	if err := writer.SetNextPacketAdaptationField(source); err != nil {
 		t.Fatal(err)
 	}
@@ -230,19 +242,23 @@ func TestTSPacketizerPreservesAllAdaptationMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	packets := writer.TakePackets()
-	got := astits.CloneAdaptationFieldWithoutStuffing(
-		packets[0].AdaptationField,
-	)
-	want := astits.CloneAdaptationFieldWithoutStuffing(source)
+	packets := writer.Packets()
+	got := packets[0].AdaptationField
+	want.StuffingLength = TSPacketPayloadCapacity - len(packets[0].Payload) - astits.AdaptationFieldSizeWithoutStuffing(want)
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("adaptation metadata = %+v, want %+v", got, want)
 	}
 }
 
 func TestTSPacketizerValidatesPESLifecycle(t *testing.T) {
-	packetizer := NewTSPacketizer(0x100)
+	packetizer := NewTSPacketizer(0x100, &PacketPool{})
 
+	if err := packetizer.SetNextPacketAdaptationField(&astits.PacketAdaptationField{
+		HasTransportPrivateData: true,
+		TransportPrivateData:    make([]byte, TSPacketPayloadCapacity-3),
+	}); err == nil {
+		t.Fatal("accepted an adaptation field that leaves no room for payload")
+	}
 	if err := packetizer.WritePESPayload([]byte{1}); err == nil {
 		t.Fatal("write outside PES succeeded")
 	}
@@ -264,7 +280,7 @@ func TestTSPacketizerValidatesPESLifecycle(t *testing.T) {
 }
 
 func TestTSPacketizerForwardsHeaderAndPayloadAsOnePES(t *testing.T) {
-	packetizer := NewTSPacketizer(0x100)
+	packetizer := NewTSPacketizer(0x100, &PacketPool{})
 	payload := bytes.Repeat([]byte{0xAB}, 360)
 
 	if err := packetizer.BeginPES(testPESHeader); err != nil {
@@ -280,7 +296,7 @@ func TestTSPacketizerForwardsHeaderAndPayloadAsOnePES(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	packets := packetizer.TakePackets()
+	packets := packetizer.Packets()
 	var pesBytes []byte
 	for i, packet := range packets {
 		pesBytes = append(pesBytes, packet.Payload...)
@@ -292,13 +308,14 @@ func TestTSPacketizerForwardsHeaderAndPayloadAsOnePES(t *testing.T) {
 	if !bytes.Equal(pesBytes, want) {
 		t.Fatal("reconstructed PES differs from input")
 	}
-	if packets := packetizer.TakePackets(); len(packets) != 0 {
-		t.Fatalf("second TakePackets returned %d packets", len(packets))
+	packetizer.ClearPackets()
+	if packets := packetizer.Packets(); len(packets) != 0 {
+		t.Fatalf("ClearPackets left %d packets", len(packets))
 	}
 }
 
 func TestTSPacketizerStartsEachPESWithPUSI(t *testing.T) {
-	packetizer := NewTSPacketizer(0x100)
+	packetizer := NewTSPacketizer(0x100, &PacketPool{})
 
 	for i := 0; i < 2; i++ {
 		if err := packetizer.BeginPES(testPESHeader); err != nil {
@@ -312,7 +329,7 @@ func TestTSPacketizerStartsEachPESWithPUSI(t *testing.T) {
 		}
 	}
 
-	packets := packetizer.TakePackets()
+	packets := packetizer.Packets()
 	if len(packets) != 2 {
 		t.Fatalf("packet count = %d, want 2", len(packets))
 	}
