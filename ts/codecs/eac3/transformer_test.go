@@ -124,11 +124,11 @@ func TestTransformerRetainsBufferForNextSyncframe(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if len(transformer.buffer) != 0 {
-		t.Fatalf("buffer length = %d, want 0", len(transformer.buffer))
+	if transformer.buffer.Len() != 0 {
+		t.Fatalf("buffer length = %d, want 0", transformer.buffer.Len())
 	}
-	if cap(transformer.buffer) < len(frame) {
-		t.Fatalf("buffer capacity = %d, want at least %d", cap(transformer.buffer), len(frame))
+	if transformer.buffer.Cap() < len(frame) {
+		t.Fatalf("buffer capacity = %d, want at least %d", transformer.buffer.Cap(), len(frame))
 	}
 }
 
@@ -177,15 +177,21 @@ func TestTransformerPublishesEnhancedAC3Setup(t *testing.T) {
 }
 
 func TestTransformerPreservesPESBoundariesAcrossSyncframe(t *testing.T) {
-	frame := eac3Frame(64, 3)
+	dependent := eac3Frame(64, 3)
+	dependent[2] |= 1 << 6
+	firstPES := append(eac3Frame(4096, 3), dependent[:20]...)
 	next := &pesHandler{}
-	transformer := NewTransformer(next, &blockCryptor{}, discardPMTPatch)
+	block := &blockCryptor{}
+	transformer := NewTransformer(next, block, discardPMTPatch)
 
 	if err := transformer.PESHeader(pesHeader()); err != nil {
 		t.Fatal(err)
 	}
-	if err := transformer.PESPayload(frame[:20]); err != nil {
+	if err := transformer.PESPayload(firstPES); err != nil {
 		t.Fatal(err)
+	}
+	if transformer.buffer.Cap() < len(firstPES) {
+		t.Fatal("discarded the frame buffer while retaining a partial syncframe")
 	}
 	if err := transformer.PESEnd(); err != nil {
 		t.Fatal(err)
@@ -193,7 +199,7 @@ func TestTransformerPreservesPESBoundariesAcrossSyncframe(t *testing.T) {
 	if err := transformer.PESHeader(pesHeader()); err != nil {
 		t.Fatal(err)
 	}
-	if err := transformer.PESPayload(frame[20:]); err != nil {
+	if err := transformer.PESPayload(dependent[20:]); err != nil {
 		t.Fatal(err)
 	}
 	if err := transformer.PESEnd(); err != nil {
@@ -206,7 +212,10 @@ func TestTransformerPreservesPESBoundariesAcrossSyncframe(t *testing.T) {
 	if len(next.payloads) != 2 || next.ends != 2 {
 		t.Fatalf("PES payloads = %d, ends = %d", len(next.payloads), next.ends)
 	}
-	if !bytes.Equal(next.payloads[0], frame[:20]) || !bytes.Equal(next.payloads[1], frame[20:]) {
+	if block.resets != 1 || len(block.blocks) != 2 {
+		t.Fatalf("resets = %d, encrypted syncframes = %d", block.resets, len(block.blocks))
+	}
+	if !bytes.Equal(next.payloads[0], firstPES) || !bytes.Equal(next.payloads[1], dependent[20:]) {
 		t.Fatal("PES payload boundaries changed")
 	}
 }

@@ -49,19 +49,6 @@ func newAVCTransformer(
 	return transformer
 }
 
-func commitCompletedSlots(
-	t *testing.T,
-	assembler *outputAssembler,
-	completed []completedSlot,
-) {
-	t.Helper()
-	for _, slot := range completed {
-		if err := assembler.Commit(slot); err != nil {
-			t.Fatal(err)
-		}
-	}
-}
-
 func TestMediaStreamCarriesPCROntoRegeneratedPacket(t *testing.T) {
 	const pid = 0x100
 
@@ -92,7 +79,7 @@ func TestMediaStreamCarriesPCROntoRegeneratedPacket(t *testing.T) {
 
 	var output bytes.Buffer
 	assembler := newOutputAssembler(astits.NewMuxer(context.Background(), &output))
-	sink := newOutputAligner(pid)
+	sink := assembler.newAligner(pid)
 	stream := newMediaStream(
 		pid,
 		astits.StreamTypeH264Video,
@@ -100,16 +87,15 @@ func TestMediaStreamCarriesPCROntoRegeneratedPacket(t *testing.T) {
 		newAVCTransformer(t, sink, noopBlockCryptor{}),
 	)
 	token := assembler.Reserve()
-	completed, err := stream.Consume(token, input)
-	if err != nil {
+	if err := stream.Consume(token, input); err != nil {
 		t.Fatal(err)
 	}
-	commitCompletedSlots(t, assembler, completed)
-	completed, err = stream.Flush()
-	if err != nil {
+	if err := sink.align(); err != nil {
 		t.Fatal(err)
 	}
-	commitCompletedSlots(t, assembler, completed)
+	if err := stream.Flush(); err != nil {
+		t.Fatal(err)
+	}
 	if err := assembler.Flush(); err != nil {
 		t.Fatal(err)
 	}
@@ -171,7 +157,7 @@ func TestMediaStreamKeepsPCROnSeparateAdaptationOnlyPacket(t *testing.T) {
 
 	var output bytes.Buffer
 	assembler := newOutputAssembler(astits.NewMuxer(context.Background(), &output))
-	sink := newOutputAligner(pid)
+	sink := assembler.newAligner(pid)
 	stream := newMediaStream(
 		pid,
 		astits.StreamTypeH264Video,
@@ -179,22 +165,22 @@ func TestMediaStreamKeepsPCROnSeparateAdaptationOnlyPacket(t *testing.T) {
 		newAVCTransformer(t, sink, noopBlockCryptor{}),
 	)
 	pcrToken := assembler.Reserve()
-	completed, err := stream.Consume(pcrToken, pcrPacket)
-	if err != nil {
+	if err := stream.Consume(pcrToken, pcrPacket); err != nil {
 		t.Fatal(err)
 	}
-	commitCompletedSlots(t, assembler, completed)
+	if err := sink.align(); err != nil {
+		t.Fatal(err)
+	}
 	pesToken := assembler.Reserve()
-	completed, err = stream.Consume(pesToken, pesPacket)
-	if err != nil {
+	if err := stream.Consume(pesToken, pesPacket); err != nil {
 		t.Fatal(err)
 	}
-	commitCompletedSlots(t, assembler, completed)
-	completed, err = stream.Flush()
-	if err != nil {
+	if err := sink.align(); err != nil {
 		t.Fatal(err)
 	}
-	commitCompletedSlots(t, assembler, completed)
+	if err := stream.Flush(); err != nil {
+		t.Fatal(err)
+	}
 	if err := assembler.Flush(); err != nil {
 		t.Fatal(err)
 	}
@@ -245,10 +231,10 @@ func TestRemuxerRegeneratesCCForAdaptationOnlyPacketBetweenPES(t *testing.T) {
 		false,
 		sampleaes.Config{},
 	)
-	sink := newOutputAligner(pid)
+	sink := remuxer.output.newAligner(pid)
 	sink.ccInitialized = true
 	sink.packetizer.SetContinuityCounter(6)
-	remuxer.streams = map[uint16]*mediaStream{
+	remuxer.streams = map[uint32]*mediaStream{
 		pid: newMediaStream(
 			pid,
 			astits.StreamTypeH264Video,
@@ -314,6 +300,10 @@ func TestRemuxerKeepsNewPUSIMetadataWithNewPES(t *testing.T) {
 	first := newPacket(4, 0x11, nil)
 	pcr := &astits.ClockReference{Base: 270_000, Extension: 31}
 	second := newPacket(5, 0x22, pcr)
+	second.AdaptationField.HasTransportPrivateData = true
+	second.AdaptationField.TransportPrivateData = []byte{1, 2, 3}
+	second.AdaptationField.TransportPrivateDataLength = 3
+	wantPCR := *pcr
 
 	var output bytes.Buffer
 	remuxer := newRemuxer(
@@ -321,8 +311,8 @@ func TestRemuxerKeepsNewPUSIMetadataWithNewPES(t *testing.T) {
 		false,
 		sampleaes.Config{},
 	)
-	sink := newOutputAligner(pid)
-	remuxer.streams = map[uint16]*mediaStream{
+	sink := remuxer.output.newAligner(pid)
+	remuxer.streams = map[uint32]*mediaStream{
 		pid: newMediaStream(
 			pid,
 			astits.StreamTypeH264Video,
@@ -336,6 +326,8 @@ func TestRemuxerKeepsNewPUSIMetadataWithNewPES(t *testing.T) {
 	if err := remuxer.Consume(second); err != nil {
 		t.Fatal(err)
 	}
+	pcr.Base = 0
+	clear(second.AdaptationField.TransportPrivateData)
 	if err := remuxer.Flush(); err != nil {
 		t.Fatal(err)
 	}
@@ -369,8 +361,11 @@ func TestRemuxerKeepsNewPUSIMetadataWithNewPES(t *testing.T) {
 	if gotSecond.AdaptationField == nil || !gotSecond.AdaptationField.HasPCR {
 		t.Fatal("second PES lost its PCR")
 	}
-	if got := gotSecond.AdaptationField.PCR; got.Base != pcr.Base || got.Extension != pcr.Extension {
-		t.Fatalf("second PES PCR = %+v, want %+v", got, pcr)
+	if got := *gotSecond.AdaptationField.PCR; got != wantPCR {
+		t.Fatalf("second PES PCR = %+v, want %+v", got, wantPCR)
+	}
+	if got := gotSecond.AdaptationField.TransportPrivateData; !bytes.Equal(got, []byte{1, 2, 3}) {
+		t.Fatalf("second PES private data = %x", got)
 	}
 }
 
@@ -384,8 +379,8 @@ func TestRemuxerPreservesIdentityPESPayloadsAndPacketCount(t *testing.T) {
 
 	var output bytes.Buffer
 	remuxer := newRemuxer(astits.NewMuxer(context.Background(), &output), false, sampleaes.Config{})
-	sink := newOutputAligner(videoPID)
-	remuxer.streams = map[uint16]*mediaStream{
+	sink := remuxer.output.newAligner(videoPID)
+	remuxer.streams = map[uint32]*mediaStream{
 		videoPID: newMediaStream(
 			videoPID,
 			astits.StreamTypeH264Video,
@@ -431,8 +426,8 @@ func TestRemuxerPreservesPESPayloadsWithNoopAVCTransformer(t *testing.T) {
 
 	var output bytes.Buffer
 	remuxer := newRemuxer(astits.NewMuxer(context.Background(), &output), false, sampleaes.Config{})
-	sink := newOutputAligner(videoPID)
-	remuxer.streams = map[uint16]*mediaStream{
+	sink := remuxer.output.newAligner(videoPID)
+	remuxer.streams = map[uint32]*mediaStream{
 		videoPID: newMediaStream(
 			videoPID,
 			astits.StreamTypeH264Video,

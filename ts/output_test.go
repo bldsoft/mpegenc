@@ -3,9 +3,12 @@ package ts
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"testing"
 
 	"github.com/bldsoft/mpegenc/internal/go-astits"
+	"github.com/bldsoft/mpegenc/ts/internal/mux"
 )
 
 func TestOutputAssemblerBlocksReadyLaterSlotUntilEarlierCommits(t *testing.T) {
@@ -15,24 +18,17 @@ func TestOutputAssemblerBlocksReadyLaterSlotUntilEarlierCommits(t *testing.T) {
 	earlier := assembler.Reserve()
 	later := assembler.Reserve()
 
-	if err := assembler.Commit(completedSlot{
-		token: later,
-		packets: []*astits.Packet{
-			testAssemblerPacket(0x101, 2, nil, []byte{0xA2}),
-		},
-	}); err != nil {
+	packet := testAssemblerPacket(0x101, 2, nil, []byte{0xA2})
+	if err := assembler.CommitOriginal(later, packet); err != nil {
 		t.Fatal(err)
 	}
 	if output.Len() != 0 {
 		t.Fatalf("wrote %d bytes while earlier slot is pending", output.Len())
 	}
 
-	if err := assembler.Commit(completedSlot{
-		token: earlier,
-		packets: []*astits.Packet{
-			testAssemblerPacket(0x100, 1, nil, []byte{0xA1}),
-		},
-	}); err != nil {
+	packet.Header.PID = 0x100
+	packet.Payload[0] = 0xA1
+	if err := assembler.CommitOriginal(earlier, packet); err != nil {
 		t.Fatal(err)
 	}
 
@@ -55,12 +51,8 @@ func TestOutputAssemblerEmptyCommitUnblocksLaterSlotsWithoutWriting(t *testing.T
 	empty := assembler.Reserve()
 	later := assembler.Reserve()
 
-	if err := assembler.Commit(completedSlot{
-		token: later,
-		packets: []*astits.Packet{
-			testAssemblerPacket(0x101, 2, nil, []byte{0xB2}),
-		},
-	}); err != nil {
+	packet := testAssemblerPacket(0x101, 2, nil, []byte{0xB2})
+	if err := assembler.Commit(newCompletedSlot(later, packet)); err != nil {
 		t.Fatal(err)
 	}
 	if err := assembler.Commit(completedSlot{token: empty}); err != nil {
@@ -76,6 +68,50 @@ func TestOutputAssemblerEmptyCommitUnblocksLaterSlotsWithoutWriting(t *testing.T
 	}
 	if len(packets[0].Payload) == 0 || packets[0].Payload[0] != 0xB2 {
 		t.Fatalf("drained payload = %v, want [B2]", packets[0].Payload)
+	}
+}
+
+type shortPacketWriter struct {
+	calls int
+}
+
+func (w *shortPacketWriter) Write(p []byte) (int, error) {
+	w.calls++
+	if w.calls == 2 {
+		return len(p) - 1, nil
+	}
+	return len(p), nil
+}
+
+func TestOutputAssemblerKeepsPacketsOnShortWrite(t *testing.T) {
+	assembler := newOutputAssembler(astits.NewMuxer(t.Context(), &shortPacketWriter{}))
+	writer := mux.NewTSPacketizer(0x100, &assembler.pool)
+	emit := func(marker byte) []*astits.Packet {
+		t.Helper()
+		if err := writer.BeginPES([]byte{0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0}); err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.WritePESPayload(bytes.Repeat([]byte{marker}, mux.TSPacketPayloadCapacity)); err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.EndPES(); err != nil {
+			t.Fatal(err)
+		}
+		packets := append([]*astits.Packet(nil), writer.Packets()...)
+		writer.ClearPackets()
+		return packets
+	}
+
+	packets := emit(0x11)
+	slot := newCompletedSlot(assembler.Reserve(), packets[0])
+	slot.packets.append(packets[1:])
+	err := assembler.Commit(slot)
+	if !errors.Is(err, io.ErrShortWrite) || assembler.Len() != 1 {
+		t.Fatalf("commit returned %v with %d queued slots", err, assembler.Len())
+	}
+	emit(0x22)
+	if packets[0].Payload[9] != 0x11 || packets[1].Payload[0] != 0x11 {
+		t.Fatal("packetizer reused a partially written slot")
 	}
 }
 

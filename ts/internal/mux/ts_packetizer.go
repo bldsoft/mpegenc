@@ -8,26 +8,36 @@ import (
 
 const TSPacketPayloadCapacity = astits.MpegTsPacketSize - 4
 
-// pendingTSPacket holds the not-yet-emitted payload and metadata for one output TS packet.
-type pendingTSPacket struct {
-	payload    [TSPacketPayloadCapacity]byte
-	payloadLen int
-	pusi       bool
-	adaptation *astits.PacketAdaptationField
+type PacketPool struct {
+	free []*astits.Packet
 }
 
-func payloadCapacity(adaptation *astits.PacketAdaptationField) (int, error) {
-	if adaptation == nil {
-		// Without an adaptation field, all 184 body bytes can carry PES data
-		return TSPacketPayloadCapacity, nil
+func (p *PacketPool) Get() *astits.Packet {
+	if len(p.free) == 0 {
+		return &astits.Packet{}
 	}
-	// This size includes the adaptation_field_length byte. Source stuffing was
-	// removed before the field was transferred, so only meaningful metadata is reserved
-	size := astits.AdaptationFieldSizeWithoutStuffing(adaptation)
-	if size > TSPacketPayloadCapacity {
-		return 0, fmt.Errorf("adaptation field requires %d bytes, maximum is %d", size, TSPacketPayloadCapacity)
+	last := len(p.free) - 1
+	packet := p.free[last]
+	p.free[last] = nil
+	p.free = p.free[:last]
+	return packet
+}
+
+func (p *PacketPool) Release(packet *astits.Packet) {
+	const maxFreePackets = 256
+	if len(p.free) < maxFreePackets && packet.Header.HasPayload {
+		packet.AdaptationField = nil
+		p.free = append(p.free, packet)
 	}
-	return TSPacketPayloadCapacity - size, nil
+}
+
+// pendingTSPacket holds the not-yet-emitted payload and metadata for one output TS packet.
+type pendingTSPacket struct {
+	payload        [TSPacketPayloadCapacity]byte
+	payloadLen     int
+	pusi           bool
+	adaptationSize uint8
+	adaptation     *astits.PacketAdaptationField
 }
 
 func (p *pendingTSPacket) reset() {
@@ -37,8 +47,9 @@ func (p *pendingTSPacket) reset() {
 // TSPacketizer packetizes one PID's output PES byte stream into 188-byte TS
 // packets. It regenerates PUSI and continuity counters, preserves meaningful
 // adaptation metadata, adds stuffing to partial packets, and queues completed
-// packets until TakePackets. At most one TS payload is pending.
+// packets until ClearPackets. At most one TS payload is pending.
 type TSPacketizer struct {
+	pool    *PacketPool
 	pid     uint16
 	cc      uint8
 	current pendingTSPacket
@@ -46,8 +57,8 @@ type TSPacketizer struct {
 	packets []*astits.Packet
 }
 
-func NewTSPacketizer(pid uint16) *TSPacketizer {
-	return &TSPacketizer{pid: pid}
+func NewTSPacketizer(pid uint16, pool *PacketPool) *TSPacketizer {
+	return &TSPacketizer{pid: pid, pool: pool}
 }
 
 // SetContinuityCounter sets the counter that the next payload-bearing output packet will use.
@@ -104,25 +115,7 @@ func (w *TSPacketizer) WritePESPayload(payload []byte) error {
 func (w *TSPacketizer) writePESBytes(data []byte) error {
 	for len(data) > 0 {
 		// Check cap because a carried adaptation field may reduce maximum payload
-		capacity, err := payloadCapacity(w.current.adaptation)
-		if err != nil {
-			return fmt.Errorf("TS packetizer PID 0x%04X: %w", w.pid, err)
-		}
-		// A payload-bearing TS packet must have room for at least one payload byte
-		if capacity == 0 {
-			return fmt.Errorf(
-				"TS packetizer PID 0x%04X: adaptation field leaves no payload capacity",
-				w.pid,
-			)
-		}
-		// This is mainly a defensive state check. A packet that was made full by
-		// earlier writes must be emitted before any new bytes are assigned to it
-		if w.current.payloadLen == capacity {
-			if err := w.flushPayloadPacket(); err != nil {
-				return err
-			}
-			continue
-		}
+		capacity := TSPacketPayloadCapacity - int(w.current.adaptationSize)
 
 		// Copy only what fits after bytes already buffered in current
 		//
@@ -175,11 +168,18 @@ func (w *TSPacketizer) EndPES() error {
 	return nil
 }
 
-// TakePackets transfers all completed TS packets to the caller.
-func (w *TSPacketizer) TakePackets() []*astits.Packet {
-	packets := w.packets
-	w.packets = nil
-	return packets
+func (w *TSPacketizer) Packets() []*astits.Packet {
+	return w.packets
+}
+
+func (w *TSPacketizer) ClearPackets() {
+	const maxReusablePackets = 64
+	if cap(w.packets) > maxReusablePackets {
+		w.packets = nil
+		return
+	}
+	clear(w.packets)
+	w.packets = w.packets[:0]
 }
 
 // SetNextPacketAdaptationField schedules meaningful metadata for the next
@@ -203,10 +203,10 @@ func (w *TSPacketizer) SetNextPacketAdaptationField(
 		}
 	}
 
-	capacity, err := payloadCapacity(field)
+	size := astits.AdaptationFieldSizeWithoutStuffing(field)
 	// SetNextPacketAdaptationField is for a packet that has payload. Metadata consuming
 	// the complete body cannot be represented on such an output packet
-	if err != nil || capacity == 0 {
+	if size >= TSPacketPayloadCapacity {
 		return fmt.Errorf(
 			"TS packetizer PID 0x%04X: adaptation field leaves no payload capacity",
 			w.pid,
@@ -215,13 +215,15 @@ func (w *TSPacketizer) SetNextPacketAdaptationField(
 	// Bytes already buffered came before this source adaptation field. Flush them
 	// when they would leave no room for at least one following byte, ensuring PCR
 	// and other metadata are not attached entirely to earlier payload
-	if w.current.payloadLen >= capacity {
+	if w.current.payloadLen >= TSPacketPayloadCapacity-size {
 		if err := w.flushPayloadPacket(); err != nil {
 			return err
 		}
 	}
 	// The next PES write now fills a packet whose reduced capacity accounts for this metadata
+	field.ClearStuffing()
 	w.current.adaptation = field
+	w.current.adaptationSize = uint8(size)
 	return nil
 }
 
@@ -274,34 +276,28 @@ func (w *TSPacketizer) flushPayloadPacket() error {
 		)
 	}
 
-	packet := &astits.Packet{
+	packet := w.pool.Get()
+	*packet = astits.Packet{
 		Header: astits.PacketHeader{
 			ContinuityCounter:         w.cc,
 			HasPayload:                true,
 			PayloadUnitStartIndicator: w.current.pusi,
 			PID:                       w.pid,
 		},
-		Payload: append(
-			[]byte(nil),
-			w.current.payload[:w.current.payloadLen]...,
-		),
+		Payload: append(packet.Payload[:0], w.current.payload[:w.current.payloadLen]...),
 	}
 	remaining := TSPacketPayloadCapacity - w.current.payloadLen
 	if remaining > 0 {
-		var err error
 		packet.Header.HasAdaptationField = true
-		if w.current.adaptation == nil {
-			// No source metadata: create a field consisting entirely of stuffing
-			packet.AdaptationField, err = astits.NewStuffingAdaptationField(remaining)
+		if w.current.adaptation != nil {
+			packet.AdaptationField = w.current.adaptation
+			packet.AdaptationField.StuffingLength = remaining - int(w.current.adaptationSize)
 		} else {
-			packet.AdaptationField, err = astits.AdaptationFieldWithSize(w.current.adaptation, remaining)
-		}
-		if err != nil {
-			return fmt.Errorf(
-				"TS packetizer PID 0x%04X: prepare adaptation field: %w",
-				w.pid,
-				err,
-			)
+			field, err := astits.NewStuffingAdaptationField(remaining)
+			if err != nil {
+				return fmt.Errorf("TS packetizer PID 0x%04X: prepare adaptation field: %w", w.pid, err)
+			}
+			packet.AdaptationField = field
 		}
 	}
 	w.packets = append(w.packets, packet)
@@ -317,6 +313,7 @@ func (w *TSPacketizer) flushPendingAdaptationOnly() error {
 		return err
 	}
 	w.current.adaptation = nil
+	w.current.adaptationSize = 0
 	return nil
 }
 
@@ -325,8 +322,7 @@ func (w *TSPacketizer) flushPendingAdaptationOnly() error {
 func (w *TSPacketizer) writeAdaptationOnly(
 	field *astits.PacketAdaptationField,
 ) error {
-	adaptation, err := astits.AdaptationFieldWithSize(field, TSPacketPayloadCapacity)
-	if err != nil {
+	if err := field.SetSize(TSPacketPayloadCapacity); err != nil {
 		return fmt.Errorf(
 			"TS packetizer PID 0x%04X: prepare adaptation-only field: %w",
 			w.pid,
@@ -339,7 +335,7 @@ func (w *TSPacketizer) writeAdaptationOnly(
 			HasAdaptationField: true,
 			PID:                w.pid,
 		},
-		AdaptationField: adaptation,
+		AdaptationField: field,
 	})
 	return nil
 }

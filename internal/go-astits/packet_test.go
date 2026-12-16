@@ -42,21 +42,25 @@ func packetShort(h PacketHeader, payload []byte) ([]byte, *Packet) {
 }
 
 func TestParsePacket(t *testing.T) {
+	var pb packetBuffer
 	// Packet not starting with a sync
 	buf := &bytes.Buffer{}
 	w := astikit.NewBitsWriter(astikit.BitsWriterOptions{Writer: buf})
 	w.Write(uint16(1)) // Invalid sync byte
-	_, err := parsePacket(astikit.NewBytesIterator(buf.Bytes()), nil)
+	pb.raw = buf.Bytes()
+	_, err := pb.parsePacket()
 	assert.EqualError(t, err, ErrPacketMustStartWithASyncByte.Error())
 
 	// Valid
 	b, ep := packet(packetHeader, *packetAdaptationField, []byte("payload"), true)
-	p, err := parsePacket(astikit.NewBytesIterator(b), nil)
+	pb.raw = b
+	p, err := pb.parsePacket()
 	assert.NoError(t, err)
 	assert.Equal(t, p, ep)
 
 	// Skip
-	_, err = parsePacket(astikit.NewBytesIterator(b), func(p *Packet) bool { return true })
+	pb.skip = func(p *Packet) bool { return true }
+	_, err = pb.parsePacket()
 	assert.EqualError(t, err, errSkippedPacket.Error())
 }
 
@@ -68,51 +72,48 @@ func TestPayloadOffset(t *testing.T) {
 func TestWritePacket(t *testing.T) {
 	eb, ep := packet(packetHeader, *packetAdaptationField, []byte("payload"), false)
 	buf := &bytes.Buffer{}
-	w := astikit.NewBitsWriter(astikit.BitsWriterOptions{Writer: buf})
-	n, err := writePacket(w, ep, MpegTsPacketSize)
-	assert.NoError(t, err)
+	n, err := NewMuxer(t.Context(), buf).WritePacket(ep)
+	require.NoError(t, err)
 	assert.Equal(t, MpegTsPacketSize, n)
-	assert.Equal(t, n, buf.Len())
-	assert.Equal(t, len(eb), buf.Len())
 	assert.Equal(t, eb, buf.Bytes())
 }
 
 // mpegenc's custom test for zero-length adaptation fields
 func TestPacketWithZeroLengthAdaptationFieldRoundTrip(t *testing.T) {
+	var pb packetBuffer
 	raw := append(
 		[]byte{syncByte, 0x01, 0x00, 0x30, 0x00},
 		bytes.Repeat([]byte{0xab}, 183)...,
 	)
 
-	p, err := parsePacket(astikit.NewBytesIterator(raw), nil)
+	pb.raw = raw
+	p, err := pb.parsePacket()
 	require.NoError(t, err)
 	require.Len(t, p.Payload, 183)
 
 	buf := &bytes.Buffer{}
-	w := astikit.NewBitsWriter(astikit.BitsWriterOptions{Writer: buf})
-	_, err = writePacket(w, p, MpegTsPacketSize)
+	_, err = NewMuxer(t.Context(), buf).WritePacket(p)
 	require.NoError(t, err)
 	assert.Equal(t, raw, buf.Bytes())
 }
 
 func TestWritePacket_HeaderOnly(t *testing.T) {
+	var pb packetBuffer
 	shortPacketHeader := packetHeader
 	shortPacketHeader.HasPayload = false
 	shortPacketHeader.HasAdaptationField = false
 	_, ep := packetShort(shortPacketHeader, nil)
 
 	buf := &bytes.Buffer{}
-	w := astikit.NewBitsWriter(astikit.BitsWriterOptions{Writer: buf})
-
-	n, err := writePacket(w, ep, MpegTsPacketSize)
+	n, err := NewMuxer(t.Context(), buf).WritePacket(ep)
 	assert.NoError(t, err)
 	assert.Equal(t, MpegTsPacketSize, n)
 	assert.Equal(t, n, buf.Len())
 
 	// we can't just compare bytes returned by packetShort since they're not completely correct,
 	//  so we just cross-check writePacket with parsePacket
-	i := astikit.NewBytesIterator(buf.Bytes())
-	p, err := parsePacket(i, nil)
+	pb.raw = buf.Bytes()
+	p, err := pb.parsePacket()
 	assert.NoError(t, err)
 	assert.Equal(t, ep, p)
 }
@@ -189,13 +190,9 @@ func TestParsePacketHeader(t *testing.T) {
 }
 
 func TestWritePacketHeader(t *testing.T) {
-	buf := &bytes.Buffer{}
-	w := astikit.NewBitsWriter(astikit.BitsWriterOptions{Writer: buf})
-	bytesWritten, err := writePacketHeader(w, packetHeader)
-	assert.NoError(t, err)
-	assert.Equal(t, bytesWritten, 3)
-	assert.Equal(t, bytesWritten, buf.Len())
-	assert.Equal(t, packetHeaderBytes(packetHeader, "11"), buf.Bytes())
+	var header [mpegTsPacketHeaderSize]byte
+	writePacketHeader(header[:], packetHeader)
+	assert.Equal(t, packetHeaderBytes(packetHeader, "11"), header[:])
 }
 
 var packetAdaptationField = &PacketAdaptationField{
@@ -259,7 +256,8 @@ func packetAdaptationFieldBytes(a PacketAdaptationField) []byte {
 }
 
 func TestParsePacketAdaptationField(t *testing.T) {
-	v, err := parsePacketAdaptationField(astikit.NewBytesIterator(packetAdaptationFieldBytes(*packetAdaptationField)))
+	v := &PacketAdaptationField{}
+	err := parsePacketAdaptationField(astikit.NewBytesIterator(packetAdaptationFieldBytes(*packetAdaptationField)), v)
 	assert.Equal(t, packetAdaptationField, v)
 	assert.NoError(t, err)
 }
@@ -284,7 +282,8 @@ func TestHasAdaptationFieldData(t *testing.T) {
 }
 
 func TestCloneAdaptationFieldWithoutStuffing(t *testing.T) {
-	cloned := CloneAdaptationFieldWithoutStuffing(packetAdaptationField)
+	cloned := CloneAdaptationField(packetAdaptationField)
+	cloned.ClearStuffing()
 	require.NotNil(t, cloned)
 	assert.Equal(t, 0, cloned.Length)
 	assert.Equal(t, 0, cloned.StuffingLength)
@@ -429,9 +428,9 @@ func BenchmarkWritePCR(b *testing.B) {
 
 func BenchmarkParsePacket(b *testing.B) {
 	bs, _ := packet(packetHeader, *packetAdaptationField, []byte("payload"), true)
-
+	pb := packetBuffer{raw: bs}
+	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		b.ReportAllocs()
-		parsePacket(astikit.NewBytesIterator(bs), nil)
+		pb.parsePacket()
 	}
 }

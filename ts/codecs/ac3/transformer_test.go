@@ -153,14 +153,18 @@ func TestTransformerPublishesConfigFromHeader(t *testing.T) {
 
 func TestTransformerPreservesPESBoundariesAcrossFrame(t *testing.T) {
 	frame := ac3Frame(0)
+	firstPES := append(ac3Frame(4), frame[:40]...)
 	next := &pesHandler{}
 	transformer := NewTransformer(next, &blockCryptor{}, discardPMTPatch)
 
 	if err := transformer.PESHeader(pesHeader()); err != nil {
 		t.Fatal(err)
 	}
-	if err := transformer.PESPayload(frame[:40]); err != nil {
+	if err := transformer.PESPayload(firstPES); err != nil {
 		t.Fatal(err)
+	}
+	if transformer.buffer.Cap() < len(firstPES) {
+		t.Fatal("discarded the frame buffer while retaining a partial frame")
 	}
 	if err := transformer.PESEnd(); err != nil {
 		t.Fatal(err)
@@ -181,7 +185,7 @@ func TestTransformerPreservesPESBoundariesAcrossFrame(t *testing.T) {
 	if len(next.payloads) != 2 || next.ends != 2 {
 		t.Fatalf("PES payloads = %d, ends = %d", len(next.payloads), next.ends)
 	}
-	if !bytes.Equal(next.payloads[0], frame[:40]) || !bytes.Equal(next.payloads[1], frame[40:]) {
+	if !bytes.Equal(next.payloads[0], firstPES) || !bytes.Equal(next.payloads[1], frame[40:]) {
 		t.Fatal("PES payload boundaries changed")
 	}
 }

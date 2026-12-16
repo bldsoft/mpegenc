@@ -17,8 +17,7 @@ type remuxer struct {
 	pat *packets.PATCollector
 	pmt *pmtTransformer
 
-	// TODO Use uint32 for runtime fast path?
-	streams map[uint16]*mediaStream
+	streams map[uint32]*mediaStream
 	output  *outputAssembler
 
 	pmtPID         uint16
@@ -35,7 +34,7 @@ func newRemuxer(writer *astits.Muxer, inputEncrypted bool, cfg sampleaes.Config)
 		output:         newOutputAssembler(writer),
 		cfg:            cfg,
 	}
-	remuxer.pmt = newPMTTransformer(inputEncrypted, remuxer.output.Commit)
+	remuxer.pmt = newPMTTransformer(inputEncrypted, remuxer.output)
 	return remuxer
 }
 
@@ -65,36 +64,25 @@ func (r *remuxer) Consume(packet *astits.Packet) error {
 		if err != nil {
 			return fmt.Errorf("remuxer: process PMT: %w", err)
 		}
-		if streams != nil {
-			if err := r.updateMediaStreams(streams); err != nil {
-				return err
-			}
+		if streams == nil {
+			return nil
 		}
-		return nil
-	default:
-		if stream, ok := r.streams[pid]; ok {
-			// We didn't see pusi yet? Passthrough
-			if !stream.Active() && packet.Header.HasPayload && !packet.Header.PayloadUnitStartIndicator {
-				return r.output.CommitOriginal(token, packet)
-			}
-			completed, err := stream.Consume(token, packet)
-			if err != nil {
-				return fmt.Errorf("remuxer: media PID 0x%04X: %w", pid, err)
-			}
-			return r.commit(completed)
-		}
-		// Pass unrecognized streams as is
+		return r.updateMediaStreams(streams)
+	}
+
+	stream := r.streams[uint32(pid)]
+	if stream == nil || (!stream.Active() && packet.Header.HasPayload && !packet.Header.PayloadUnitStartIndicator) {
 		return r.output.CommitOriginal(token, packet)
 	}
+	if err := stream.Consume(token, packet); err != nil {
+		return fmt.Errorf("remuxer: media PID 0x%04X: %w", pid, err)
+	}
+	return stream.sink.align()
 }
 
 func (r *remuxer) Flush() error {
 	for pid, stream := range r.streams {
-		completed, err := stream.Flush()
-		if err != nil {
-			return fmt.Errorf("remuxer: flush media PID 0x%04X: %w", pid, err)
-		}
-		if err := r.commit(completed); err != nil {
+		if err := stream.Flush(); err != nil {
 			return fmt.Errorf("remuxer: flush media PID 0x%04X: %w", pid, err)
 		}
 	}
@@ -104,15 +92,6 @@ func (r *remuxer) Flush() error {
 	return r.output.Flush()
 }
 
-func (r *remuxer) commit(completed []completedSlot) error {
-	for _, slot := range completed {
-		if err := r.output.Commit(slot); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // Fills mediastreams if not already filled. Ignore new ones otherwise
 // TODO better update them if something has changed.
 func (r *remuxer) updateMediaStreams(streams []*astits.PMTElementaryStream) error {
@@ -120,30 +99,23 @@ func (r *remuxer) updateMediaStreams(streams []*astits.PMTElementaryStream) erro
 		return nil
 	}
 
-	pidToStreamType := make(map[uint16]astits.StreamType, len(streams))
+	r.streams = make(map[uint32]*mediaStream, len(streams))
 	for _, stream := range streams {
-		if !transformer.SupportedMediaType(stream.StreamType, r.inputEncrypted) {
+		pid, streamType := stream.ElementaryPID, stream.StreamType
+		if !transformer.SupportedMediaType(streamType, r.inputEncrypted) || r.streams[uint32(pid)] != nil {
 			continue
 		}
-		if _, duplicate := pidToStreamType[stream.ElementaryPID]; duplicate {
-			continue
-		}
-		pidToStreamType[stream.ElementaryPID] = stream.StreamType
-	}
-
-	r.streams = make(map[uint16]*mediaStream, len(pidToStreamType))
-	for pid, streamType := range pidToStreamType {
-		sink := newOutputAligner(pid)
+		sink := r.output.newAligner(pid)
 		mediaTransformer, err := transformer.NewTransformer(
 			streamType,
 			sink,
-			r.cfg,
+			sampleaes.NewStreamEncryptor(r.cfg),
 			r.pmt.Signal(pid),
 		)
 		if err != nil {
 			return fmt.Errorf("remuxer: create media PID 0x%04X: %w", pid, err)
 		}
-		r.streams[pid] = newMediaStream(pid, streamType, sink, mediaTransformer)
+		r.streams[uint32(pid)] = newMediaStream(pid, streamType, sink, mediaTransformer)
 	}
 	return nil
 }

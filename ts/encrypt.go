@@ -4,9 +4,9 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"github.com/bldsoft/mpegenc/sampleaes"
 
 	"github.com/bldsoft/mpegenc/internal/go-astits"
+	"github.com/bldsoft/mpegenc/sampleaes"
 )
 
 func Encrypt(ctx context.Context, r io.Reader, w io.Writer, cfg sampleaes.Config) error {
@@ -29,10 +29,7 @@ func process(ctx context.Context, r io.Reader, w io.Writer, cfg sampleaes.Config
 	remuxer := newRemuxer(astits.NewMuxer(ctx, w), !encrypt, cfg)
 
 	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		packet, err := dmx.NextPacket()
+		packet, err := dmx.NextPacketView()
 		if err == astits.ErrNoMorePackets {
 			break
 		}

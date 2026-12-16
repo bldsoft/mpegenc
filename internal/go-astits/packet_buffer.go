@@ -5,36 +5,27 @@ import (
 	"errors"
 	"fmt"
 	"io"
-
-	"github.com/asticode/go-astikit"
 )
 
 // packetBuffer represents a packet buffer
 type packetBuffer struct {
-	packetSize       int
-	s                PacketSkipper
-	r                io.Reader
-	packetReadBuffer []byte
+	r          io.Reader
+	skip       PacketSkipper
+	raw        []byte
+	packet     Packet
+	adaptation PacketAdaptationField
 }
 
 // newPacketBuffer creates a new packet buffer
-func newPacketBuffer(r io.Reader, packetSize int, s PacketSkipper) (pb *packetBuffer, err error) {
-	// Init
-	pb = &packetBuffer{
-		packetSize: packetSize,
-		s:          s,
-		r:          r,
-	}
-
-	// Packet size is not set
-	if pb.packetSize == 0 {
-		// Auto detect packet size
-		if pb.packetSize, err = autoDetectPacketSize(r); err != nil {
-			err = fmt.Errorf("astits: auto detecting packet size failed: %w", err)
-			return
+func newPacketBuffer(r io.Reader, packetSize int, skip PacketSkipper) (*packetBuffer, error) {
+	if packetSize == 0 {
+		var err error
+		packetSize, err = autoDetectPacketSize(r)
+		if err != nil {
+			return nil, fmt.Errorf("astits: auto detecting packet size failed: %w", err)
 		}
 	}
-	return
+	return &packetBuffer{r: r, skip: skip, raw: make([]byte, packetSize)}, nil
 }
 
 // autoDetectPacketSize updates the packet size based on the first bytes
@@ -118,31 +109,21 @@ func rewind(r io.Reader) (n int64, err error) {
 }
 
 // next fetches the next packet from the buffer
-func (pb *packetBuffer) next() (p *Packet, err error) {
-	// Read
-	if pb.packetReadBuffer == nil || len(pb.packetReadBuffer) != pb.packetSize {
-		pb.packetReadBuffer = make([]byte, pb.packetSize)
-	}
-
-	// Loop to make sure we return a packet even if first packets are skipped
-	for p == nil {
-		if _, err = io.ReadFull(pb.r, pb.packetReadBuffer); err != nil {
+func (pb *packetBuffer) next() (*Packet, error) {
+	for {
+		if _, err := io.ReadFull(pb.r, pb.raw); err != nil {
 			if err == io.EOF || err == io.ErrUnexpectedEOF {
-				err = ErrNoMorePackets
-			} else {
-				err = fmt.Errorf("astits: reading %d bytes failed: %w", pb.packetSize, err)
+				return nil, ErrNoMorePackets
 			}
-			return
+			return nil, fmt.Errorf("astits: reading %d bytes failed: %w", len(pb.raw), err)
 		}
 
-		// Parse packet
-		if p, err = parsePacket(astikit.NewBytesIterator(pb.packetReadBuffer), pb.s); err != nil {
-			if !errors.Is(err, errSkippedPacket) {
-				err = fmt.Errorf("astits: building packet failed: %w", err)
-				return
-			}
+		packet, err := pb.parsePacket()
+		if err == nil {
+			return packet, nil
+		}
+		if !errors.Is(err, errSkippedPacket) {
+			return nil, fmt.Errorf("astits: building packet failed: %w", err)
 		}
 	}
-
-	return
 }

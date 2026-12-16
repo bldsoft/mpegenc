@@ -41,38 +41,31 @@ func (s *mediaStream) Active() bool {
 func (s *mediaStream) Consume(
 	token utils.CommitToken,
 	packet *astits.Packet,
-) ([]completedSlot, error) {
+) error {
 	if packet == nil {
-		return nil, fmt.Errorf("media stream PID 0x%04X: nil packet", s.pid)
+		return fmt.Errorf("media stream PID 0x%04X: nil packet", s.pid)
 	}
 	if packet.Header.PID != s.pid {
-		return nil, fmt.Errorf(
+		return fmt.Errorf(
 			"media stream PID 0x%04X: received packet for PID 0x%04X",
 			s.pid,
 			packet.Header.PID,
 		)
 	}
 	if err := s.sink.registerInputPacket(token, packet); err != nil {
-		return nil, err
+		return err
 	}
 
 	// Pipeline will produce slots on its own via the transformer
-	if err := s.pes.Consume(
-		packet.Header.PayloadUnitStartIndicator,
-		packet.Payload,
-		s.transformer,
-	); err != nil {
-		return nil, err
-	}
-	return s.sink.align(), nil
+	return s.pes.Consume(packet.Header.PayloadUnitStartIndicator, packet.Payload, s.transformer)
 }
 
-func (s *mediaStream) Flush() ([]completedSlot, error) {
+func (s *mediaStream) Flush() error {
 	if err := s.pes.Flush(s.transformer); err != nil {
-		return nil, err
+		return err
 	}
 	if err := s.transformer.Flush(); err != nil {
-		return nil, err
+		return err
 	}
 	return s.sink.flush()
 }
