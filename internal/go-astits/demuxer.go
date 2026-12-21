@@ -1,6 +1,7 @@
 package astits
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -93,7 +94,21 @@ func DemuxerOptPacketSkipper(s PacketSkipper) func(*Demuxer) {
 }
 
 // NextPacket retrieves the next packet
-func (dmx *Demuxer) NextPacket() (p *Packet, err error) {
+func (dmx *Demuxer) NextPacket() (*Packet, error) {
+	p, err := dmx.NextPacketView()
+	if err != nil {
+		return nil, err
+	}
+	owned := *p
+	owned.Payload = bytes.Clone(p.Payload)
+	if p.AdaptationField != nil {
+		af := *p.AdaptationField
+		owned.AdaptationField = &af
+	}
+	return &owned, nil
+}
+
+func (dmx *Demuxer) NextPacketView() (p *Packet, err error) {
 	// Check ctx error
 	// TODO Handle ctx error another way since if the read blocks, everything blocks
 	// Maybe execute everything in a goroutine and listen the ctx channel in the same for loop

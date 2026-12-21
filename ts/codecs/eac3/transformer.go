@@ -1,8 +1,10 @@
 package eac3
 
 import (
+	"bytes"
 	"fmt"
 
+	"github.com/bldsoft/mpegenc/internal/utils"
 	"github.com/bldsoft/mpegenc/sampleaes"
 	"github.com/bldsoft/mpegenc/ts/internal/pmtsignal"
 	"github.com/bldsoft/mpegenc/ts/packets"
@@ -24,7 +26,7 @@ type Transformer struct {
 	signal pmtsignal.Signal
 
 	inputPESOpen bool
-	buffer       []byte
+	buffer       bytes.Buffer
 	pes          []pendingPES
 	configSent   bool
 }
@@ -71,7 +73,7 @@ func (t *Transformer) PESPayload(payload []byte) error {
 	if !t.inputPESOpen {
 		return fmt.Errorf("E-AC-3 transformer: payload outside PES")
 	}
-	t.buffer = append(t.buffer, payload...)
+	t.buffer.Write(payload)
 	t.pes[len(t.pes)-1].bytes += len(payload)
 	return t.processFrames()
 }
@@ -92,7 +94,7 @@ func (t *Transformer) Flush() error {
 	if err := t.processFrames(); err != nil {
 		return err
 	}
-	if len(t.buffer) != 0 {
+	if t.buffer.Len() != 0 {
 		return fmt.Errorf("E-AC-3 transformer: truncated syncframe")
 	}
 	if err := t.finishPES(); err != nil {
@@ -106,10 +108,11 @@ func (t *Transformer) Flush() error {
 
 func (t *Transformer) processFrames() error {
 	for {
-		if len(t.buffer) < eac3HeaderSize {
+		data := t.buffer.Bytes()
+		if len(data) < eac3HeaderSize {
 			return nil
 		}
-		header, err := parseSyncframeHeader(t.buffer)
+		header, err := parseSyncframeHeader(data)
 		if err != nil {
 			return err
 		}
@@ -122,7 +125,7 @@ func (t *Transformer) processFrames() error {
 			}
 			t.configSent = true
 		}
-		if len(t.buffer) < header.frameSize {
+		if len(data) < header.frameSize {
 			return nil
 		}
 
@@ -132,7 +135,7 @@ func (t *Transformer) processFrames() error {
 			}
 		}
 
-		frame := t.buffer[:header.frameSize]
+		frame := data[:header.frameSize]
 		if header.frameSize > eac3ClearLead {
 			protectedSize := (header.frameSize - eac3ClearLead) / 16 * 16
 			if protectedSize > 0 {
@@ -144,11 +147,7 @@ func (t *Transformer) processFrames() error {
 		if err := t.write(frame); err != nil {
 			return err
 		}
-		if len(t.buffer) == header.frameSize {
-			t.buffer = t.buffer[:0]
-		} else {
-			t.buffer = t.buffer[header.frameSize:]
-		}
+		t.buffer.Next(header.frameSize)
 	}
 }
 
@@ -239,8 +238,7 @@ func (t *Transformer) finishPES() error {
 		if err := t.next.PESEnd(); err != nil {
 			return err
 		}
-		t.pes[0] = pendingPES{}
-		t.pes = t.pes[1:]
+		t.pes = utils.DropPrefix(t.pes, 1)
 	}
 	return nil
 }

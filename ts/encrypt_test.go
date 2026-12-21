@@ -3,6 +3,8 @@ package ts
 import (
 	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/rand"
 	"io"
 	"testing"
@@ -158,7 +160,7 @@ func ac3LikePayload() []byte {
 
 func TestAACEncryption(t *testing.T) {
 	const audioPID = 0x101
-	payload := adtsLikePayload(64)
+	payload := adtsLikePayload(450)
 	original := buildSyntheticTS(t, []tsStream{
 		{pid: audioPID, streamType: astits.StreamTypeADTS},
 	}, []tsPES{{pid: audioPID, payload: payload}})
@@ -169,12 +171,17 @@ func TestAACEncryption(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got := demuxPESPayloads(t, bytes.NewReader(encrypted.Bytes()))[audioPID][0]
-	if !bytes.Equal(got[:23], payload[:23]) || !bytes.Equal(got[55:], payload[55:]) {
-		t.Fatal("AAC clear bytes changed")
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if bytes.Equal(got[23:55], payload[23:55]) {
-		t.Fatal("AAC protected bytes unchanged")
+	want := bytes.Clone(payload)
+	protected := want[adtsHeaderSize+aes.BlockSize:]
+	protected = protected[:len(protected)/aes.BlockSize*aes.BlockSize]
+	cipher.NewCBCEncrypter(block, iv).CryptBlocks(protected, protected)
+	got := demuxPESPayloads(t, bytes.NewReader(encrypted.Bytes()))[audioPID][0]
+	if !bytes.Equal(got, want) {
+		t.Fatal("AAC frame spanning multiple TS packets was encrypted incorrectly")
 	}
 }
 
@@ -198,6 +205,42 @@ func TestAC3Encryption(t *testing.T) {
 	if bytes.Equal(got[16:], payload[16:]) {
 		t.Fatal("AC-3 protected bytes unchanged")
 	}
+}
+
+func TestEAC3IndependentCBCPerPID(t *testing.T) {
+	key, iv := testKeyIV()
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	streams := []tsStream{
+		{pid: 0x101, streamType: astits.StreamTypeEAC3Audio},
+		{pid: 0x102, streamType: astits.StreamTypeEAC3Audio},
+	}
+	var packets []tsPES
+	modes := make(map[uint16]cipher.BlockMode)
+	want := make(map[uint16][][]byte)
+	for _, frameType := range []byte{0, 1, 2, 1} {
+		for _, stream := range streams {
+			pid := stream.pid
+			frame := bytes.Repeat([]byte{byte(pid)}, 64)
+			copy(frame, []byte{0x0b, 0x77, frameType << 6, byte(len(frame)/2 - 1), 0x34, 0x80})
+			packets = append(packets, tsPES{pid: pid, payload: frame})
+			if frameType != 1 {
+				modes[pid] = cipher.NewCBCEncrypter(block, iv)
+			}
+			expected := bytes.Clone(frame)
+			modes[pid].CryptBlocks(expected[16:], expected[16:])
+			want[pid] = append(want[pid], expected)
+		}
+	}
+
+	input := buildSyntheticTS(t, streams, packets)
+	var output bytes.Buffer
+	if err := Encrypt(t.Context(), bytes.NewReader(input), &output, sampleaes.Config{Key: key, IV: iv}); err != nil {
+		t.Fatal(err)
+	}
+	assertPESRoundTrip(t, want, demuxPESPayloads(t, bytes.NewReader(output.Bytes())))
 }
 
 func TestAACMultiFramePES(t *testing.T) {

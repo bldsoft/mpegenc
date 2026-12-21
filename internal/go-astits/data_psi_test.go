@@ -207,7 +207,8 @@ func TestPacketizePSISection(t *testing.T) {
 		Payload:         make([]byte, 20),
 	}
 
-	packet, err := PacketizePSISection(source, psi.Sections[3])
+	packet := ClonePacket(source)
+	err = packet.SetPSISection(psi.Sections[3])
 	assert.NoError(t, err)
 	assert.Len(t, source.Payload, 20)
 	assert.Equal(t, byte(0), packet.Payload[0])

@@ -126,48 +126,35 @@ func MarshalPSISection(section *PSISection) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-func PacketizePSISection(packet *Packet, section *PSISection) (*Packet, error) {
+func (p *Packet) SetPSISection(section *PSISection) error {
 	encoded, err := MarshalPSISection(section)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
-	output := ClonePacket(packet)
-	required := len(encoded) + 1
-	if required > len(output.Payload) {
-		adaptationSize := MpegTsPacketSize - 4 - len(output.Payload)
-		targetSize := adaptationSize - (required - len(output.Payload))
-		minimumSize := AdaptationFieldSizeWithoutStuffing(output.AdaptationField)
-		if !HasAdaptationFieldData(output.AdaptationField) {
-			minimumSize = 0
-		}
-		if targetSize < minimumSize {
-			return nil, fmt.Errorf("astits: PSI section does not fit one TS packet")
+	required := 1 + len(encoded)
+	if required > len(p.Payload) {
+		targetSize := MpegTsPacketSize - 4 - required
+		if targetSize < 0 || (HasAdaptationFieldData(p.AdaptationField) && targetSize < AdaptationFieldSizeWithoutStuffing(p.AdaptationField)) {
+			return fmt.Errorf("astits: PSI section does not fit one TS packet")
 		}
 		if targetSize == 0 {
-			output.Header.HasAdaptationField = false
-			output.AdaptationField = nil
+			p.AdaptationField = nil
 		} else {
-			output.Header.HasAdaptationField = true
-			output.AdaptationField, err = AdaptationFieldWithSize(
-				output.AdaptationField,
-				targetSize,
-			)
+			p.AdaptationField, err = AdaptationFieldWithSize(p.AdaptationField, targetSize)
 			if err != nil {
-				return nil, err
+				return err
 			}
 		}
-		output.Payload = make([]byte, required)
-	} else {
-		for i := range output.Payload {
-			output.Payload[i] = 0xFF
-		}
+		p.Header.HasAdaptationField = targetSize != 0
+		p.Payload = make([]byte, required)
 	}
-	output.Header.HasPayload = true
-	output.Header.PayloadUnitStartIndicator = true
-	output.Payload[0] = 0
-	copy(output.Payload[1:], encoded)
-	return output, nil
+	p.Header.HasPayload = true
+	p.Header.PayloadUnitStartIndicator = true
+	p.Payload[0] = 0
+	copy(p.Payload[1:], encoded)
+	copy(p.Payload[required:], packetStuffing)
+	return nil
 }
 
 // parsePSIData parses a PSI data

@@ -32,3 +32,19 @@ func (e *CBCEncryptor) CryptBlocks(data []byte) error {
 	e.mode.CryptBlocks(data, data)
 	return nil
 }
+
+type streamEncryptor struct {
+	*CBCEncryptor
+}
+
+func NewStreamEncryptor(cfg Config) BlockCryptor {
+	return streamEncryptor{NewCBCEncryptor(cfg)}
+}
+
+func (e streamEncryptor) Reset() error {
+	if mode, ok := e.mode.(interface{ SetIV([]byte) }); ok {
+		mode.SetIV(e.initIV[:])
+		return nil
+	}
+	return e.CBCEncryptor.Reset()
+}

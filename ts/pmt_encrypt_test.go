@@ -93,40 +93,41 @@ func TestPMTProcessorReleasesRepeatedPMTsAfterAACConfig(t *testing.T) {
 		{pid: audioPID, streamType: astits.StreamTypeADTS},
 	}, []tsPES{{pid: audioPID, payload: adtsLikePayload(64)}})
 	packet := findPMTPacket(t, input)
-	completed := make([]completedSlot, 0, 3)
-	processor := newPMTTransformer(false, func(slot completedSlot) error {
-		completed = append(completed, slot)
-		return nil
-	})
+	var output bytes.Buffer
+	assembler := newOutputAssembler(astits.NewMuxer(t.Context(), &output))
+	processor := newPMTTransformer(false, assembler)
 
-	_, err := processor.Consume(0, packet)
+	packet.Header.ContinuityCounter = 4
+	_, err := processor.Consume(assembler.Reserve(), packet)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = processor.Consume(1, packet)
+	packet.Header.ContinuityCounter = 5
+	_, err = processor.Consume(assembler.Reserve(), packet)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(completed) != 0 || len(processor.pending) != 2 {
+	if output.Len() != 0 || len(processor.pending) != 2 {
 		t.Fatal("PMT packets were not held")
 	}
 
 	if err := processor.Signal(audioPID)(func(*astits.PMTElementaryStream) {}); err != nil {
 		t.Fatal(err)
 	}
-	if len(completed) != 2 || completed[0].token != 0 || completed[1].token != 1 {
-		t.Fatalf("completed = %+v", completed)
+	packets := demuxAssemblerPackets(t, output.Bytes())
+	if len(packets) != 2 || packets[0].Header.ContinuityCounter != 4 || packets[1].Header.ContinuityCounter != 5 {
+		t.Fatal("buffered PMTs lost their original order or continuity counters")
 	}
 	if len(processor.pending) != 0 {
 		t.Fatalf("pending PMTs = %d", len(processor.pending))
 	}
 
-	_, err = processor.Consume(2, packet)
+	_, err = processor.Consume(assembler.Reserve(), packet)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(completed) != 3 || completed[2].token != 2 {
-		t.Fatalf("completed = %+v", completed)
+	if output.Len() != 3*astits.MpegTsPacketSize || assembler.Len() != 0 {
+		t.Fatal("PMT was not emitted immediately after configuration")
 	}
 }
 
@@ -138,8 +139,9 @@ func TestPMTProcessorRejectsSplitPMT(t *testing.T) {
 	packet := astits.ClonePacket(findPMTPacket(t, input))
 	packet.Payload = packet.Payload[:8]
 
-	processor := newPMTTransformer(false, func(completedSlot) error { return nil })
-	_, err := processor.Consume(0, packet)
+	assembler := newOutputAssembler(astits.NewMuxer(t.Context(), &bytes.Buffer{}))
+	processor := newPMTTransformer(false, assembler)
+	_, err := processor.Consume(assembler.Reserve(), packet)
 	if err == nil || !strings.Contains(err.Error(), "split PMT is unsupported") {
 		t.Fatalf("error = %v", err)
 	}

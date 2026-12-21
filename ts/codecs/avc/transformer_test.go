@@ -581,6 +581,44 @@ func TestTransformerEscapesAcrossPESBoundary(t *testing.T) {
 	}
 }
 
+func TestTransformerEscapesBothEdgesOfEncryptedBlock(t *testing.T) {
+	const secondBlock = 32 + 16 + 144
+	const after = secondBlock + 16
+	nal := bytes.Repeat([]byte{0x55}, after+2)
+	nal[0], nal[secondBlock-1], nal[after] = 0x65, 0, 1
+	input := append([]byte{0, 0, 1}, nal...)
+	block := &recordingBlockCryptor{}
+	block.mutate = func(data []byte) {
+		if len(block.blocks) == 2 {
+			data[0], data[1], data[14], data[15] = 0, 2, 0, 0
+		}
+	}
+	next := &pesHandlerEvents{}
+	transformer := newTransformer(next, block)
+	if err := transformer.PESHeader(testVideoPESHeader()); err != nil {
+		t.Fatal(err)
+	}
+	if err := transformer.PESPayload(input[:3+49]); err != nil {
+		t.Fatal(err)
+	}
+	if err := transformer.PESPayload(input[3+49:]); err != nil {
+		t.Fatal(err)
+	}
+	if err := transformer.PESEnd(); err != nil {
+		t.Fatal(err)
+	}
+	if err := transformer.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	want := append(bytes.Clone(input[:3+secondBlock]), 0, 3, 2)
+	want = append(want, nal[secondBlock+2:after-2]...)
+	want = append(want, 0, 0, 3, 1, 0x55)
+	if !bytes.Equal(next.payload, want) {
+		t.Fatalf("payload = %x, want %x", next.payload, want)
+	}
+}
+
 func TestTransformerPropagatesBlockCryptorError(t *testing.T) {
 	wantErr := errors.New("crypt failed")
 	block := &recordingBlockCryptor{cryptErr: wantErr}

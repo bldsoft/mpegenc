@@ -18,18 +18,18 @@ import (
 func NewTransformer(
 	streamType astits.StreamType,
 	next packets.PESHandler,
-	cfg sampleaes.Config,
+	block sampleaes.BlockCryptor,
 	signal pmtsignal.Signal,
 ) (codecs.MediaTransformer, error) {
 	switch streamType {
 	case astits.StreamTypeH264Video:
-		return avc.NewTransformer(next, sampleaes.NewCBCEncryptor(cfg), signal)
+		return avc.NewTransformer(next, block, signal)
 	case astits.StreamTypeADTS:
-		return aac.NewTransformer(next, sampleaes.NewCBCEncryptor(cfg), signal), nil
+		return aac.NewTransformer(next, block, signal), nil
 	case astits.StreamTypeAC3Audio:
-		return ac3.NewTransformer(next, sampleaes.NewCBCEncryptor(cfg), signal), nil
+		return ac3.NewTransformer(next, block, signal), nil
 	case astits.StreamTypeEAC3Audio:
-		return eac3.NewTransformer(next, sampleaes.NewCBCEncryptor(cfg), signal), nil
+		return eac3.NewTransformer(next, block, signal), nil
 	default:
 		return nil, fmt.Errorf("unsupported media stream type 0x%02X", streamType)
 	}

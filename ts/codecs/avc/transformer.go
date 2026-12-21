@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 
+	"github.com/bldsoft/mpegenc/internal/utils"
 	"github.com/bldsoft/mpegenc/sampleaes"
 	"github.com/bldsoft/mpegenc/ts/internal/pmtsignal"
 	"github.com/bldsoft/mpegenc/ts/packets"
@@ -181,7 +182,11 @@ func (t *Transformer) PESPayload(payload []byte) error {
 	}
 
 	for len(payload) > 0 {
-		startCode := bytes.Index(payload, annexBStartCode)
+		startCode := -1
+		noPair := t.nalEncrypted && !bytes.Contains(payload, []byte{0, 0})
+		if !noPair {
+			startCode = bytes.Index(payload, annexBStartCode)
+		}
 		if startCode < 0 {
 			end := len(payload)
 			for end > 0 && payload[end-1] == 0 {
@@ -189,7 +194,7 @@ func (t *Transformer) PESPayload(payload []byte) error {
 			}
 			// Everything except trailing zeros is definitely NAL data
 			if end > 0 {
-				if err := t.writeNAL(payload[:end]); err != nil {
+				if err := t.writeNAL(payload[:end], noPair); err != nil {
 					return err
 				}
 			}
@@ -202,7 +207,7 @@ func (t *Transformer) PESPayload(payload []byte) error {
 			start--
 		}
 		if start > 0 {
-			if err := t.writeNAL(payload[:start]); err != nil {
+			if err := t.writeNAL(payload[:start], false); err != nil {
 				return err
 			}
 		}
@@ -255,7 +260,7 @@ func (t *Transformer) Flush() error {
 	return t.finishPES()
 }
 
-func (t *Transformer) writeNAL(data []byte) error {
+func (t *Transformer) writeNAL(data []byte, noPair bool) error {
 	if t.nalState == avcNALStateNone {
 		return fmt.Errorf("AVC transformer: bytes before Annex-B start code")
 	}
@@ -304,7 +309,11 @@ func (t *Transformer) writeNAL(data []byte) error {
 		// Clear regions can be written as whole slices
 		if t.skip > 0 {
 			n := min(len(data), t.skip)
-			if err := t.write(data[:n], true); err != nil {
+			escape := !noPair || t.escaper.zeroRun != 0
+			if !escape && data[n-1] == 0 {
+				t.escaper.zeroRun = 1
+			}
+			if err := t.write(data[:n], escape); err != nil {
 				return err
 			}
 			t.skip -= n
@@ -338,7 +347,7 @@ func (t *Transformer) writeNAL(data []byte) error {
 func (t *Transformer) writeNALZeros(n int) error {
 	for n > 0 {
 		size := min(n, len(zeroBytes))
-		if err := t.writeNAL(zeroBytes[:size]); err != nil {
+		if err := t.writeNAL(zeroBytes[:size], false); err != nil {
 			return err
 		}
 		n -= size
@@ -395,7 +404,7 @@ func (t *Transformer) write(data []byte, escaped bool) error {
 		// Never consume bytes owned by the following PES in this iteration
 		n := min(len(data), pes.bytes)
 		output := data[:n]
-		if escaped {
+		if escaped && (t.escaper.zeroRun != 0 || bytes.IndexByte(output, 0) >= 0) {
 			t.scratch = t.escaper.Append(t.scratch[:0], output)
 			output = t.scratch
 		}
@@ -427,7 +436,7 @@ func (t *Transformer) finishPES() error {
 		if err := t.next.PESEnd(); err != nil {
 			return err
 		}
-		t.pes = t.pes[1:]
+		t.pes = utils.DropPrefix(t.pes, 1)
 	}
 	return nil
 }

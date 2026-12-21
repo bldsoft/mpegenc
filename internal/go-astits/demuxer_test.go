@@ -59,7 +59,7 @@ func TestDemuxerNextPacket(t *testing.T) {
 	p, err := dmx.NextPacket()
 	assert.NoError(t, err)
 	assert.Equal(t, p1, p)
-	assert.Equal(t, 192, dmx.packetBuffer.packetSize)
+	assert.Len(t, dmx.packetBuffer.raw, 192)
 
 	// Second packet
 	p, err = dmx.NextPacket()
@@ -69,6 +69,29 @@ func TestDemuxerNextPacket(t *testing.T) {
 	// EOF
 	_, err = dmx.NextPacket()
 	assert.EqualError(t, err, ErrNoMorePackets.Error())
+}
+
+func TestDemuxerNextPacketView(t *testing.T) {
+	withAF, want := packet(packetHeader, *packetAdaptationField, []byte("first"), false)
+	header := packetHeader
+	header.HasAdaptationField = false
+	plain, wantPlain := packetShort(header, bytes.Repeat([]byte{0x42}, MpegTsPacketSize-4))
+	input := bytes.Join([][]byte{withAF, withAF, plain}, nil)
+	dmx := NewDemuxer(t.Context(), bytes.NewReader(input), DemuxerOptPacketSize(MpegTsPacketSize))
+
+	owned, err := dmx.NextPacket()
+	assert.NoError(t, err)
+	view, err := dmx.NextPacketView()
+	assert.NoError(t, err)
+	assert.Equal(t, want, view)
+	view.AdaptationField.PCR.Base++
+	view.AdaptationField.TransportPrivateData[0]++
+	view, err = dmx.NextPacketView()
+	assert.NoError(t, err)
+	assert.Equal(t, wantPlain, view)
+	assert.Equal(t, want, owned)
+	_, err = dmx.NextPacketView()
+	assert.Equal(t, ErrNoMorePackets, err)
 }
 
 func TestDemuxerNextData(t *testing.T) {
